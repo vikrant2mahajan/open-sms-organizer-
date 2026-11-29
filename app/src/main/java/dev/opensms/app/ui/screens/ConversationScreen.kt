@@ -20,8 +20,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
@@ -31,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,11 +53,13 @@ fun ConversationScreen(
     activeSims: List<SimOption> = emptyList(),
     onCopyOtp: (String) -> Unit,
     onToggleStarMessage: (Long) -> Unit = {},
+    onDeleteMessage: (Long) -> Unit = {},
     onSendReply: (body: String, subscriptionId: Int?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var draft by remember { mutableStateOf("") }
     var selectedSubId by remember(activeSims) { mutableStateOf(activeSims.firstOrNull()?.subscriptionId) }
+    var pendingDeleteMessage by remember { mutableStateOf<SmsMessage?>(null) }
     val newestFirst = remember(messages) { messages.sortedByDescending { it.timestampMillis } }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -138,6 +143,17 @@ fun ConversationScreen(
                                         },
                                     )
                                 }
+                                IconButton(
+                                    onClick = { pendingDeleteMessage = msg },
+                                    modifier = Modifier.size(20.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Delete,
+                                        contentDescription = "Delete message",
+                                        modifier = Modifier.size(14.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     }
@@ -190,5 +206,28 @@ fun ConversationScreen(
                 Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = "Send SMS")
             }
         }
+    }
+
+    pendingDeleteMessage?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteMessage = null },
+            title = { Text("Delete message?") },
+            text = { Text("This will delete this SMS from the conversation.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteMessage = null
+                        onDeleteMessage(msg.id)
+                    },
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteMessage = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }

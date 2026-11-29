@@ -32,6 +32,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.EventNote
 import androidx.compose.material.icons.outlined.Inbox
@@ -332,6 +333,7 @@ private fun OpenSmsRoot(
     var showSearch by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showComposeDialog by remember { mutableStateOf(false) }
+    var confirmDeleteActiveThread by remember { mutableStateOf(false) }
     var composeRecipient by remember { mutableStateOf("") }
     var composeBody by remember { mutableStateOf("") }
     var activeThread by remember { mutableStateOf<SmsMessage?>(null) }
@@ -469,7 +471,11 @@ private fun OpenSmsRoot(
                     )
                 },
                 actions = {
-                    if (activeThread == null) {
+                    if (activeThread != null) {
+                        IconButton(onClick = { confirmDeleteActiveThread = true }) {
+                            Icon(Icons.Outlined.Delete, contentDescription = "Delete thread")
+                        }
+                    } else {
                         IconButton(
                             onClick = {
                                 showSettings = false
@@ -562,6 +568,24 @@ private fun OpenSmsRoot(
                                 repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
                             }
                             messages = refreshed
+                        }
+                    },
+                    onDeleteMessage = { msgId ->
+                        scope.launch {
+                            val (deletedSystemRows, refreshed) = withContext(Dispatchers.IO) {
+                                val rows = repo.deleteMessagePermanently(msgId)
+                                rows to repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                            }
+                            messages = refreshed
+                            if (refreshed.none { it.threadId == threadRoot.threadId }) {
+                                activeThread = null
+                            }
+                            val feedback = if (deletedSystemRows > 0 || isDefaultSmsApp) {
+                                "Message deleted"
+                            } else {
+                                "Removed from index (set Open SMS as default to delete from system SMS)"
+                            }
+                            snackbarHostState.showSnackbar(feedback)
                         }
                     },
                     onSendReply = { text, subId ->
@@ -694,14 +718,19 @@ private fun OpenSmsRoot(
                         snackbarHostState.showSnackbar(label)
                     }
                 },
-                onDeleteThread = { threadId ->
+                onDeleteThreads = { threadIds ->
                     scope.launch {
-                        val refreshed = withContext(Dispatchers.IO) {
-                            repo.deleteThread(threadId)
-                            repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                        val (deletedSystemRows, refreshed) = withContext(Dispatchers.IO) {
+                            val rows = repo.deleteThreads(threadIds)
+                            rows to repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
                         }
                         messages = refreshed
-                        snackbarHostState.showSnackbar("Thread deleted")
+                        val feedback = if (deletedSystemRows > 0 || isDefaultSmsApp) {
+                            if (threadIds.size == 1) "Thread deleted" else "Deleted ${threadIds.size} threads"
+                        } else {
+                            "Removed from index (set Open SMS as default to delete from system SMS)"
+                        }
+                        snackbarHostState.showSnackbar(feedback)
                     }
                 },
                 modifier = mod,
@@ -723,6 +752,51 @@ private fun OpenSmsRoot(
                 modifier = mod,
             )
             else -> RemindersScreen(reminders = reminders, modifier = mod)
+        }
+
+        if (confirmDeleteActiveThread && activeThread != null) {
+            val threadToDelete = activeThread!!
+            AlertDialog(
+                onDismissRequest = { confirmDeleteActiveThread = false },
+                title = { Text("Delete conversation?") },
+                text = {
+                    Text(
+                        if (isDefaultSmsApp) {
+                            "This permanently deletes all messages with ${threadToDelete.contactName ?: threadToDelete.normalizedEntity}."
+                        } else {
+                            "This removes the conversation from Open SMS. Set Open SMS as default to also delete from system SMS."
+                        },
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            confirmDeleteActiveThread = false
+                            activeThread = null
+                            scope.launch {
+                                val (deletedSystemRows, refreshed) = withContext(Dispatchers.IO) {
+                                    val rows = repo.deleteThread(threadToDelete.threadId)
+                                    rows to repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                                }
+                                messages = refreshed
+                                val feedback = if (deletedSystemRows > 0 || isDefaultSmsApp) {
+                                    "Conversation deleted"
+                                } else {
+                                    "Removed from index (set Open SMS as default to delete from system SMS)"
+                                }
+                                snackbarHostState.showSnackbar(feedback)
+                            }
+                        },
+                    ) {
+                        Text("Delete")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmDeleteActiveThread = false }) {
+                        Text("Cancel")
+                    }
+                },
+            )
         }
 
         if (showComposeDialog) {

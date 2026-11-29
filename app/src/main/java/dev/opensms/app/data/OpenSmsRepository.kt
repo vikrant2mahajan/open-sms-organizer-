@@ -305,17 +305,20 @@ class OpenSmsRepository(
         return archived
     }
 
-    fun deleteThread(threadId: Long) {
+    fun deleteThread(threadId: Long): Int {
         val threadMsgs = getThreadMessages(threadId)
         threadMsgs.forEach { store.delete(it.id) }
-        runCatching {
+        return runCatching {
             context.contentResolver.delete(
                 Telephony.Sms.CONTENT_URI,
                 "${Telephony.Sms.THREAD_ID} = ?",
                 arrayOf(threadId.toString()),
             )
-        }
+        }.getOrDefault(0)
     }
+
+    fun deleteThreads(threadIds: Set<Long>): Int =
+        threadIds.sumOf { deleteThread(it) }
 
     fun getSenderOverrides(): Map<String, SmsCategory> =
         prefs.getStringSet(KEY_SENDER_OVERRIDES, emptySet())
@@ -466,15 +469,15 @@ class OpenSmsRepository(
         }
     }
 
-    fun deleteMessagePermanently(messageId: Long) {
+    fun deleteMessagePermanently(messageId: Long): Int {
         store.delete(messageId)
-        runCatching {
+        return runCatching {
             context.contentResolver.delete(
                 Telephony.Sms.CONTENT_URI,
                 "${Telephony.Sms._ID} = ?",
                 arrayOf(messageId.toString()),
             )
-        }
+        }.getOrDefault(0)
     }
 
     fun dismissFromDigest(messageId: Long) {

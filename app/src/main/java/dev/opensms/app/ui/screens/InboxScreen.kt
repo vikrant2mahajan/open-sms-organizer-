@@ -1,7 +1,8 @@
 package dev.opensms.app.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,17 +22,24 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.MarkEmailRead
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -39,8 +47,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,6 +85,7 @@ private data class ThreadSummary(
     val isPinned: Boolean,
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun InboxScreen(
     messages: List<SmsMessage>,
@@ -91,10 +103,12 @@ fun InboxScreen(
     onToggleArchiveThread: (Long) -> Unit = {},
     onMarkThreadRead: (Long, Boolean) -> Unit = { _, _ -> },
     onMoveSenderCategory: (SmsMessage, SmsCategory) -> Unit = { _, _ -> },
-    onDeleteThread: (Long) -> Unit = {},
+    onDeleteThreads: (Set<Long>) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedFilter by remember { mutableStateOf(InboxFilter.ALL) }
+    var selectedThreadIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var pendingDeleteThreadIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
 
     val threads = remember(messages, selectedFilter, pinnedThreadIds) {
         val grouped = messages.groupBy { if (it.threadId != 0L) it.threadId else it.id }
@@ -132,6 +146,60 @@ fun InboxScreen(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
+        if (selectedThreadIds.isNotEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { selectedThreadIds = emptySet() }) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Clear selection")
+                        }
+                        Text(
+                            text = "${selectedThreadIds.size} selected",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Row {
+                        IconButton(
+                            onClick = {
+                                selectedThreadIds.forEach { onMarkThreadRead(it, true) }
+                                selectedThreadIds = emptySet()
+                            },
+                        ) {
+                            Icon(Icons.Outlined.MarkEmailRead, contentDescription = "Mark selected read")
+                        }
+                        IconButton(
+                            onClick = {
+                                selectedThreadIds.forEach { onToggleArchiveThread(it) }
+                                selectedThreadIds = emptySet()
+                            },
+                        ) {
+                            Icon(Icons.Outlined.Archive, contentDescription = "Archive selected")
+                        }
+                        IconButton(
+                            onClick = { pendingDeleteThreadIds = selectedThreadIds },
+                        ) {
+                            Icon(
+                                Icons.Outlined.Delete,
+                                contentDescription = "Delete selected",
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (!hasReadSms) {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -223,27 +291,148 @@ fun InboxScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(threads, key = { it.latest.threadId.takeIf { id -> id != 0L } ?: it.latest.id }) { summary ->
-                SmsRowCard(
-                    summary = summary,
-                    onCopyOtp = onCopyOtp,
-                    onClick = { onSelectMessage(summary.latest) },
-                    onTogglePin = { onTogglePinThread(summary.latest.threadId) },
-                    onToggleStar = { onToggleStarMessage(summary.latest.id) },
-                    onToggleArchive = { onToggleArchiveThread(summary.latest.threadId) },
-                    onMarkReadToggle = { onMarkThreadRead(summary.latest.threadId, summary.unreadCount > 0) },
-                    onMoveCategory = { cat -> onMoveSenderCategory(summary.latest, cat) },
-                    onDelete = { onDeleteThread(summary.latest.threadId) },
+                val threadId = summary.latest.threadId
+                val isSelected = threadId in selectedThreadIds
+                val dismissState = rememberSwipeToDismissBoxState(
+                    confirmValueChange = { value ->
+                        when (value) {
+                            SwipeToDismissBoxValue.StartToEnd -> {
+                                onToggleArchiveThread(threadId)
+                                false
+                            }
+                            SwipeToDismissBoxValue.EndToStart -> {
+                                pendingDeleteThreadIds = setOf(threadId)
+                                false
+                            }
+                            SwipeToDismissBoxValue.Settled -> false
+                        }
+                    },
                 )
+
+                SwipeToDismissBox(
+                    state = dismissState,
+                    enableDismissFromStartToEnd = selectedThreadIds.isEmpty(),
+                    enableDismissFromEndToStart = selectedThreadIds.isEmpty(),
+                    backgroundContent = {
+                        val isRightSwipe = dismissState.dismissDirection == SwipeToDismissBoxValue.StartToEnd
+                        val bgColor = if (isRightSwipe) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.errorContainer
+                        }
+                        val iconTint = if (isRightSwipe) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(bgColor)
+                                .padding(horizontal = 20.dp),
+                            contentAlignment = if (isRightSwipe) Alignment.CenterStart else Alignment.CenterEnd,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isRightSwipe) Icons.Outlined.Archive else Icons.Outlined.Delete,
+                                    contentDescription = if (isRightSwipe) "Archive" else "Delete",
+                                    tint = iconTint,
+                                )
+                                Text(
+                                    text = if (isRightSwipe) {
+                                        if (summary.latest.isArchived) "Unarchive" else "Archive"
+                                    } else {
+                                        "Delete"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = iconTint,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    },
+                ) {
+                    SmsRowCard(
+                        summary = summary,
+                        isSelected = isSelected,
+                        onCopyOtp = onCopyOtp,
+                        onClick = {
+                            if (selectedThreadIds.isNotEmpty()) {
+                                selectedThreadIds = if (isSelected) {
+                                    selectedThreadIds - threadId
+                                } else {
+                                    selectedThreadIds + threadId
+                                }
+                            } else {
+                                onSelectMessage(summary.latest)
+                            }
+                        },
+                        onLongClick = {
+                            selectedThreadIds = if (isSelected) {
+                                selectedThreadIds - threadId
+                            } else {
+                                selectedThreadIds + threadId
+                            }
+                        },
+                        onTogglePin = { onTogglePinThread(threadId) },
+                        onToggleStar = { onToggleStarMessage(summary.latest.id) },
+                        onToggleArchive = { onToggleArchiveThread(threadId) },
+                        onMarkReadToggle = { onMarkThreadRead(threadId, summary.unreadCount > 0) },
+                        onMoveCategory = { cat -> onMoveSenderCategory(summary.latest, cat) },
+                        onDelete = { pendingDeleteThreadIds = setOf(threadId) },
+                    )
+                }
             }
         }
     }
+
+    if (pendingDeleteThreadIds.isNotEmpty()) {
+        val count = pendingDeleteThreadIds.size
+        AlertDialog(
+            onDismissRequest = { pendingDeleteThreadIds = emptySet() },
+            title = { Text(if (count == 1) "Delete thread?" else "Delete $count threads?") },
+            text = {
+                Text(
+                    if (isDefaultSmsApp) {
+                        "This permanently deletes the selected conversation(s) from your device."
+                    } else {
+                        "This removes the conversation(s) from Open SMS. Set Open SMS as default to also delete from system SMS."
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val toDelete = pendingDeleteThreadIds
+                        pendingDeleteThreadIds = emptySet()
+                        selectedThreadIds = selectedThreadIds - toDelete
+                        onDeleteThreads(toDelete)
+                    },
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteThreadIds = emptySet() }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SmsRowCard(
     summary: ThreadSummary,
+    isSelected: Boolean,
     onCopyOtp: (String) -> Unit,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
     onTogglePin: () -> Unit,
     onToggleStar: () -> Unit,
     onToggleArchive: () -> Unit,
@@ -262,10 +451,14 @@ private fun SmsRowCard(
 
     Surface(
         shape = RoundedCornerShape(16.dp),
-        tonalElevation = if (summary.unreadCount > 0) 2.dp else 0.dp,
+        color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
+        tonalElevation = if (summary.unreadCount > 0 || isSelected) 2.dp else 0.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
     ) {
         Row(
             modifier = Modifier.padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 4.dp),
@@ -275,15 +468,25 @@ private fun SmsRowCard(
                 modifier = Modifier
                     .size(42.dp)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primaryContainer),
+                    .background(
+                        if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primaryContainer,
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = initials,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                if (isSelected) {
+                    Icon(
+                        Icons.Filled.Check,
+                        contentDescription = "Selected",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                    )
+                } else {
+                    Text(
+                        text = initials,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
