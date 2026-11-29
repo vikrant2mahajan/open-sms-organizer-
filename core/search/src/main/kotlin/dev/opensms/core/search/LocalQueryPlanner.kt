@@ -19,6 +19,11 @@ class LocalQueryPlanner(
     private val llmSynthesizer: LocalLlmSynthesizer? = null,
 ) {
     private val spendIntentRegex = Regex("""\b(how\s+much|total\s+spend|spent|spending|spend|expenses?|expense)\b""", RegexOption.IGNORE_CASE)
+    private val balanceIntentRegex = Regex("""\b(balance|balances|avbl\s+bal|available\s+bal|how\s+much\s+in\s+my\s+account)\b""", RegexOption.IGNORE_CASE)
+    private val topMerchantIntentRegex = Regex("""\b(top\s+merchants?|most\s+spent|where\s+did\s+i\s+spend|top\s+spends?|most\s+expensive\s+place)\b""", RegexOption.IGNORE_CASE)
+    private val subscriptionIntentRegex = Regex("""\b(subscriptions?|recurring|autopay|mandates?|monthly\s+charges?)\b""", RegexOption.IGNORE_CASE)
+    private val creditIntentRegex = Regex("""\b(received|credited|credits?|salary|refund|refunds?|income|cashback)\b""", RegexOption.IGNORE_CASE)
+    private val biggestIntentRegex = Regex("""\b(biggest|largest|highest|max|maximum)\s+(expense|spend|transaction|debit|purchase)\b""", RegexOption.IGNORE_CASE)
     private val otpIntentRegex = Regex("""\b(otp|otps|verification\s+codes?|passcode)\b""", RegexOption.IGNORE_CASE)
     private val billIntentRegex = Regex("""\b(upcoming\s+bills?|due\s+bills?|bills?\s+due|policy\s+number|pnr)\b""", RegexOption.IGNORE_CASE)
     private val timePhraseRegex = Regex(
@@ -60,6 +65,179 @@ class LocalQueryPlanner(
         val expenseCat = baseFilter.expenseCategory ?: detectExpenseCategory(q)
         val entity = baseFilter.normalizedEntity ?: detectKnownEntity(q)
         val residualQuery = extractResidualKeywords(q, entity, expenseCat)
+
+        // 0a. Bank Balance Lookup Intent
+        if (balanceIntentRegex.containsMatchIn(q) && !financeLocked) {
+            val filter = baseFilter.copy(
+                normalizedEntity = entity,
+                categories = setOf(SmsCategory.TRANSACTION),
+                excludeFinanceLocked = false,
+                limit = 2000,
+            )
+            val messages = store.search(filter)
+            val withBalance = messages.filter { it.transaction?.availableBalance != null }
+            val latestByAccount = withBalance
+                .groupBy { (it.transaction!!.institution) to (it.transaction!!.accountLast4 ?: "") }
+                .values
+                .map { group -> group.maxByOrNull { it.timestampMillis }!! }
+                .sortedByDescending { it.timestampMillis }
+
+            if (latestByAccount.isNotEmpty()) {
+                val primary = latestByAccount.first()
+                val tx = primary.transaction!!
+                val subtitle = latestByAccount.take(3).joinToString(" · ") { m ->
+                    val t = m.transaction!!
+                    val acct = t.accountLast4?.let { " XX$it" } ?: ""
+                    "${t.institution}$acct: ₹${"%,.0f".format(t.availableBalance!!)}"
+                }
+                return SearchResponse(
+                    answerCard = AnswerCard(
+                        title = if (latestByAccount.size == 1) "${tx.institution} Balance" else "Latest Bank Balances (${latestByAccount.size})",
+                        primaryValue = "₹${"%,.2f".format(tx.availableBalance!!)}",
+                        subtitle = subtitle,
+                        sourceMessageIds = latestByAccount.map { it.id },
+                    ),
+                    messages = latestByAccount,
+                    totalMatches = latestByAccount.size,
+                )
+            }
+        }
+
+        // 0b. Top Merchants / Where did I spend most?
+        if (topMerchantIntentRegex.containsMatchIn(q) && !financeLocked) {
+            val filter = baseFilter.copy(
+                normalizedEntity = entity,
+                expenseCategory = expenseCat,
+                fromTimestampMillis = fromMs,
+                toTimestampMillis = toMs,
+                categories = setOf(SmsCategory.TRANSACTION),
+                excludeFinanceLocked = false,
+                limit = 2000,
+            )
+            val messages = store.search(filter)
+            val debits = messages.filter { m ->
+                val t = m.transaction
+                t != null && !t.isSelfTransfer && (
+                    t.type == dev.opensms.core.model.TransactionType.DEBIT ||
+                        t.type == dev.opensms.core.model.TransactionType.ATM_WITHDRAWAL ||
+                        t.type == dev.opensms.core.model.TransactionType.AUTOPAY_MANDATE
+                    )
+            }
+            val ranked = debits
+                .groupBy { it.transaction!!.merchant?.takeIf { m -> m.isNotBlank() } ?: it.transaction!!.institution }
+                .map { (name, list) -> Triple(name, list.sumOf { it.transaction!!.amount }, list) }
+                .sortedByDescending { it.second }
+            val top = ranked.firstOrNull()
+            if (top != null) {
+                val breakdown = ranked.take(4).joinToString(" · ") { (name, amt, list) ->
+                    "$name ₹${"%,.0f".format(amt)} (${list.size})"
+                }
+                return SearchResponse(
+                    answerCard = AnswerCard(
+                        title = "Top Merchant",
+                        primaryValue = "${top.first} · ₹${"%,.0f".format(top.second)}",
+                        subtitle = breakdown,
+                        sourceMessageIds = top.third.map { it.id },
+                    ),
+                    messages = debits.take(100),
+                    totalMatches = debits.size,
+                )
+            }
+        }
+
+        // 0c. Recurring Subscriptions / Autopay
+        if (subscriptionIntentRegex.containsMatchIn(q) && !financeLocked) {
+            val filter = baseFilter.copy(
+                categories = setOf(SmsCategory.TRANSACTION),
+                excludeFinanceLocked = false,
+                limit = 2000,
+            )
+            val messages = store.search(filter)
+            val recurring = ExpenseDashboardBuilder.detectRecurringSubscriptions(messages)
+            val recurringIds = recurring.flatMap { it.messageIds }.toSet()
+            val matchedMessages = messages.filter { it.id in recurringIds }
+            val monthlyTotal = recurring.sumOf { it.typicalAmount }
+            val subtitle = if (recurring.isEmpty()) {
+                "No recurring charges or autopay mandates found yet"
+            } else {
+                recurring.take(4).joinToString(" · ") { "${it.merchant} ₹${"%,.0f".format(it.typicalAmount)}" }
+            }
+            return SearchResponse(
+                answerCard = AnswerCard(
+                    title = "Recurring & Subscriptions (${recurring.size})",
+                    primaryValue = "₹${"%,.0f".format(monthlyTotal)}/mo",
+                    subtitle = subtitle,
+                    sourceMessageIds = recurringIds.toList(),
+                ),
+                messages = matchedMessages,
+                totalMatches = matchedMessages.size,
+            )
+        }
+
+        // 0d. Credits / Salary / Refunds
+        if (creditIntentRegex.containsMatchIn(q) && !financeLocked) {
+            val filter = baseFilter.copy(
+                normalizedEntity = entity,
+                fromTimestampMillis = fromMs,
+                toTimestampMillis = toMs,
+                categories = setOf(SmsCategory.TRANSACTION),
+                excludeFinanceLocked = false,
+                limit = 2000,
+            )
+            val messages = store.search(filter).filter { m ->
+                val t = m.transaction
+                t != null && (
+                    t.type == dev.opensms.core.model.TransactionType.CREDIT ||
+                        t.type == dev.opensms.core.model.TransactionType.REFUND
+                    )
+            }
+            val total = messages.sumOf { it.transaction!!.amount }
+            return SearchResponse(
+                answerCard = AnswerCard(
+                    title = listOfNotNull(entity, "Credits & Refunds").joinToString(" · "),
+                    primaryValue = "₹${"%,.2f".format(total)}",
+                    subtitle = "Across ${messages.size} credit/refund SMS",
+                    sourceMessageIds = messages.map { it.id },
+                ),
+                messages = messages.take(100),
+                totalMatches = messages.size,
+            )
+        }
+
+        // 0e. Biggest / Largest Expense
+        if (biggestIntentRegex.containsMatchIn(q) && !financeLocked) {
+            val filter = baseFilter.copy(
+                normalizedEntity = entity,
+                expenseCategory = expenseCat,
+                fromTimestampMillis = fromMs,
+                toTimestampMillis = toMs,
+                categories = setOf(SmsCategory.TRANSACTION),
+                excludeFinanceLocked = false,
+                limit = 2000,
+            )
+            val debits = store.search(filter).filter { m ->
+                val t = m.transaction
+                t != null && !t.isSelfTransfer && (
+                    t.type == dev.opensms.core.model.TransactionType.DEBIT ||
+                        t.type == dev.opensms.core.model.TransactionType.ATM_WITHDRAWAL ||
+                        t.type == dev.opensms.core.model.TransactionType.AUTOPAY_MANDATE
+                    )
+            }.sortedByDescending { it.transaction!!.amount }
+            val top = debits.firstOrNull()
+            if (top != null) {
+                val tx = top.transaction!!
+                return SearchResponse(
+                    answerCard = AnswerCard(
+                        title = "Largest Expense",
+                        primaryValue = "₹${"%,.2f".format(tx.amount)}",
+                        subtitle = "${tx.merchant ?: tx.institution} · ${tx.expenseCategory.displayName}",
+                        sourceMessageIds = listOf(top.id),
+                    ),
+                    messages = debits.take(25),
+                    totalMatches = debits.size,
+                )
+            }
+        }
 
         // 1. Spend / Expense Aggregation Intent
         if (spendIntentRegex.containsMatchIn(q) && !financeLocked) {

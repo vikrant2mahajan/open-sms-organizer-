@@ -94,6 +94,7 @@ import dev.opensms.core.classifier.SmsHygieneEngine
 import dev.opensms.core.model.ExpenseDashboard
 import dev.opensms.core.model.SmsCategory
 import dev.opensms.core.model.SmsMessage
+import dev.opensms.core.search.DigestPrioritizer
 import dev.opensms.core.search.ExpenseDashboardBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -374,6 +375,7 @@ private fun OpenSmsRoot(
 ) {
     var messages by remember { mutableStateOf<List<SmsMessage>>(emptyList()) }
     var pinnedThreadIds by remember { mutableStateOf(repo.getPinnedThreadIds()) }
+    var dismissedDigestIds by remember { mutableStateOf(repo.getDismissedDigestIds()) }
     var syncProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var selectedTab by remember { mutableIntStateOf(0) }
     var showSearch by remember { mutableStateOf(false) }
@@ -490,6 +492,15 @@ private fun OpenSmsRoot(
         }
     }
     val reminders = remember(messages) { messages.mapNotNull { it.reminder } }
+    val digestCards = remember(messages, financeLockEnabled, dismissedDigestIds) {
+        runCatching {
+            DigestPrioritizer.build(
+                messages = messages,
+                maskFinanceAmounts = financeLockEnabled,
+                dismissedIds = dismissedDigestIds,
+            )
+        }.getOrDefault(emptyList())
+    }
     val backupFile = remember { File(activity.filesDir, "opensms-backup.opensms.enc") }
 
     Scaffold(
@@ -731,6 +742,7 @@ private fun OpenSmsRoot(
             selectedTab == 0 -> InboxScreen(
                 messages = messages,
                 pinnedThreadIds = pinnedThreadIds,
+                digestCards = digestCards,
                 hasReadSms = hasReadSms,
                 isDefaultSmsApp = isDefaultSmsApp,
                 syncProgress = syncProgress,
@@ -744,6 +756,13 @@ private fun OpenSmsRoot(
                     scope.launch { snackbarHostState.showSnackbar("Copied OTP $code") }
                 },
                 onSelectMessage = { activeThread = it },
+                onOpenDigestCard = { card ->
+                    messages.firstOrNull { it.id == card.messageId }?.let { activeThread = it }
+                },
+                onDismissDigestCard = { msgId ->
+                    repo.dismissFromDigest(msgId)
+                    dismissedDigestIds = repo.getDismissedDigestIds()
+                },
                 onTogglePinThread = { threadId ->
                     val pinned = repo.togglePinThread(threadId)
                     pinnedThreadIds = repo.getPinnedThreadIds()

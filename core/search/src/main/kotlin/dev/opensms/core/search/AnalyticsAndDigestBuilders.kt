@@ -17,7 +17,41 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 
+data class RecurringCharge(
+    val merchant: String,
+    val typicalAmount: Double,
+    val monthsObserved: Int,
+    val messageIds: List<Long>,
+)
+
 object ExpenseDashboardBuilder {
+    fun detectRecurringSubscriptions(messages: List<SmsMessage>): List<RecurringCharge> {
+        val monthFormatter = DateTimeFormatter.ofPattern("yyyy-MM").withZone(ZoneOffset.UTC)
+        val txs = messages.mapNotNull { it.transaction }.filter { it.isSpendDebit() }
+        val byMerchant = txs.groupBy {
+            (it.merchant?.takeIf { m -> m.isNotBlank() } ?: it.institution).trim()
+        }
+        val recurring = mutableListOf<RecurringCharge>()
+        for ((merchant, list) in byMerchant) {
+            val hasExplicitMandate = list.any {
+                it.type == TransactionType.AUTOPAY_MANDATE || it.expenseCategory == ExpenseCategory.SUBSCRIPTIONS
+            }
+            val months = list.map { monthFormatter.format(Instant.ofEpochMilli(it.timestampMillis)) }.toSet()
+            val sortedAmounts = list.map { it.amount }.sorted()
+            val median = sortedAmounts[sortedAmounts.size / 2]
+            val consistentAmount = sortedAmounts.all { abs(it - median) <= (median * 0.15).coerceAtLeast(25.0) }
+            if (hasExplicitMandate || (months.size >= 2 && consistentAmount)) {
+                recurring += RecurringCharge(
+                    merchant = merchant,
+                    typicalAmount = median,
+                    monthsObserved = months.size.coerceAtLeast(1),
+                    messageIds = list.map { it.messageId },
+                )
+            }
+        }
+        return recurring.sortedByDescending { it.typicalAmount }
+    }
+
     fun build(
         messages: List<SmsMessage>,
         currency: String = "INR",
@@ -84,7 +118,7 @@ object ExpenseDashboardBuilder {
             }
             .sortedByDescending { it.lastUpdatedMillis }
 
-        val insights = buildInsights(allTxs, monthlyTrend, currentMonthTxs)
+        val insights = buildInsights(messages, allTxs, monthlyTrend, currentMonthTxs)
 
         return ExpenseDashboard(
             currency = currency,
@@ -99,6 +133,7 @@ object ExpenseDashboardBuilder {
     }
 
     private fun buildInsights(
+        messages: List<SmsMessage>,
         allTxs: List<FinancialTransaction>,
         monthlyTrend: List<MonthlySpend>,
         currentMonthDebits: List<FinancialTransaction>,
@@ -113,6 +148,48 @@ object ExpenseDashboardBuilder {
                 detail = "Spending is ${"%.0f".format(latestDelta)}% higher than last month.",
                 sourceMessageIds = currentMonthDebits.map { it.messageId }.take(5),
             )
+        }
+
+        // Top merchant callout for current month
+        val topMerchant = currentMonthDebits
+            .groupBy { it.merchant?.takeIf { m -> m.isNotBlank() } ?: it.institution }
+            .map { (name, list) -> Triple(name, list.sumOf { it.amount }, list) }
+            .maxByOrNull { it.second }
+        if (topMerchant != null && topMerchant.third.size >= 2) {
+            insights += ExpenseInsight(
+                id = "insight-top-merchant",
+                title = "Top merchant: ${topMerchant.first}",
+                detail = "₹${"%,.0f".format(topMerchant.second)} across ${topMerchant.third.size} transactions this month.",
+                sourceMessageIds = topMerchant.third.map { it.messageId },
+            )
+        }
+
+        // Recurring subscriptions / autopay burn
+        val recurring = detectRecurringSubscriptions(messages)
+        if (recurring.isNotEmpty()) {
+            val totalRecurring = recurring.sumOf { it.typicalAmount }
+            val names = recurring.take(3).joinToString(", ") { it.merchant }
+            insights += ExpenseInsight(
+                id = "insight-recurring",
+                title = "${recurring.size} recurring charge${if (recurring.size == 1) "" else "s"} (~₹${"%,.0f".format(totalRecurring)}/mo)",
+                detail = "Detected: $names",
+                sourceMessageIds = recurring.flatMap { it.messageIds }.take(10),
+            )
+        }
+
+        // High-value transaction anomaly alert
+        if (currentMonthDebits.size >= 3) {
+            val sortedAmounts = currentMonthDebits.map { it.amount }.sorted()
+            val median = sortedAmounts[sortedAmounts.size / 2]
+            val biggest = currentMonthDebits.maxByOrNull { it.amount }
+            if (biggest != null && biggest.amount >= 5_000.0 && biggest.amount >= median * 3.0) {
+                insights += ExpenseInsight(
+                    id = "insight-high-value-${biggest.messageId}",
+                    title = "Large transaction detected",
+                    detail = "₹${"%,.0f".format(biggest.amount)} at ${biggest.merchant ?: biggest.institution} is over 3× your typical spend.",
+                    sourceMessageIds = listOf(biggest.messageId),
+                )
+            }
         }
 
         val sortedDebits = allTxs.filter { it.isSpendDebit() }.sortedBy { it.timestampMillis }

@@ -114,6 +114,41 @@ fun ExpenseDashboardScreen(
             }
         }
 
+        if (dashboard.accounts.isNotEmpty()) {
+            item {
+                Text("Accounts & Balances", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            }
+            items(dashboard.accounts, key = { "${it.institution}-${it.accountLast4}" }) { acct ->
+                Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${acct.institution} · XX${acct.accountLast4}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "${acct.recentTransactionCount} recent transaction${if (acct.recentTransactionCount == 1) "" else "s"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            text = acct.latestBalance?.let { formatAmount(it) } ?: "—",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        }
+
         if (dashboard.insights.isNotEmpty()) {
             item {
                 Text("Smart Suggestions", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)

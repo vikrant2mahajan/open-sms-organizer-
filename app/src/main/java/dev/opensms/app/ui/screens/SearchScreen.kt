@@ -166,7 +166,16 @@ fun SearchScreen(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            listOf("OTPs from today", "Spent this month", "Food spend", "Upcoming bills", "HDFC last month").forEach { suggestion ->
+            listOf(
+                "Bank balances",
+                "Top merchants",
+                "My subscriptions",
+                "Biggest expense",
+                "Refunds & credits",
+                "Spent this month",
+                "Upcoming bills",
+                "OTPs from today",
+            ).forEach { suggestion ->
                 SuggestionChip(
                     onClick = { query = suggestion },
                     label = { Text(suggestion) },

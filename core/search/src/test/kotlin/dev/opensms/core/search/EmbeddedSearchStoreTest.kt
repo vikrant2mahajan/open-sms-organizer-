@@ -83,6 +83,27 @@ class EmbeddedSearchStoreTest {
             assertEquals("6363", swiggyOtp.answerCard?.primaryValue)
             val facetOnly = planner.ask("", nowMillis = now, baseFilter = SearchFilter(hasOtpOnly = true))
             assertTrue(facetOnly.messages.any { it.otp?.code == "6363" })
+
+            // 9. Intelligence intents: bank balances, top merchants, subscriptions, biggest expense
+            val balAns = planner.ask("Bank balances", nowMillis = now)
+            assertEquals("₹47,502.00", balAns.answerCard?.primaryValue)
+
+            val topMerchantAns = planner.ask("Top merchants this month", nowMillis = now)
+            assertNotNull(topMerchantAns.answerCard)
+            assertTrue(topMerchantAns.answerCard!!.primaryValue.contains("Zomato"))
+
+            val subsAns = planner.ask("My subscriptions", nowMillis = now)
+            assertNotNull(subsAns.answerCard)
+            assertTrue(subsAns.answerCard!!.subtitle.contains("Netflix"))
+
+            val biggestAns = planner.ask("Biggest expense this month", nowMillis = now)
+            assertEquals("₹1,500.00", biggestAns.answerCard?.primaryValue)
+
+            // 10. SmartReplyEngine suggests contextual replies for Personal SMS and skips automated SMS
+            val personalReplies = dev.opensms.core.classifier.SmartReplyEngine.suggestReplies(messages[6])
+            assertTrue(personalReplies.isNotEmpty())
+            val otpReplies = dev.opensms.core.classifier.SmartReplyEngine.suggestReplies(messages[5])
+            assertTrue(otpReplies.isEmpty())
         }
     }
 }

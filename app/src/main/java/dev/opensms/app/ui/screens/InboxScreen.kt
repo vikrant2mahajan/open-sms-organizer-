@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
@@ -65,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.opensms.app.data.SwipeAction
 import dev.opensms.app.ui.TimeFormatters
+import dev.opensms.core.model.DigestCard
 import dev.opensms.core.model.PhishingRiskLevel
 import dev.opensms.core.model.SmsCategory
 import dev.opensms.core.model.SmsMessage
@@ -91,6 +93,7 @@ private data class ThreadSummary(
 fun InboxScreen(
     messages: List<SmsMessage>,
     pinnedThreadIds: Set<Long> = emptySet(),
+    digestCards: List<DigestCard> = emptyList(),
     hasReadSms: Boolean = true,
     isDefaultSmsApp: Boolean = true,
     syncProgress: Pair<Int, Int>? = null,
@@ -101,6 +104,8 @@ fun InboxScreen(
     onRequestDefaultSms: () -> Unit = {},
     onCopyOtp: (String) -> Unit,
     onSelectMessage: (SmsMessage) -> Unit,
+    onOpenDigestCard: (DigestCard) -> Unit = {},
+    onDismissDigestCard: (Long) -> Unit = {},
     onTogglePinThread: (Long) -> Unit = {},
     onToggleStarMessage: (Long) -> Unit = {},
     onToggleArchiveThread: (Long) -> Unit = {},
@@ -286,6 +291,95 @@ fun InboxScreen(
                     onClick = { selectedFilter = filter },
                     label = { Text(filter.label) },
                 )
+            }
+        }
+
+        if (selectedFilter == InboxFilter.ALL && selectedThreadIds.isEmpty() && digestCards.isNotEmpty()) {
+            Column(modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        Icons.Outlined.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = "Smart Digest (${digestCards.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    digestCards.take(6).forEach { card ->
+                        Card(
+                            onClick = {
+                                if (card.otpCode != null) {
+                                    onCopyOtp(card.otpCode!!)
+                                } else {
+                                    onOpenDigestCard(card)
+                                }
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            ),
+                            modifier = Modifier.width(230.dp),
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = card.senderTitle,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(
+                                        onClick = { onDismissDigestCard(card.messageId) },
+                                        modifier = Modifier.size(20.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.Close,
+                                            contentDescription = "Dismiss",
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = card.summary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = card.actionLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 

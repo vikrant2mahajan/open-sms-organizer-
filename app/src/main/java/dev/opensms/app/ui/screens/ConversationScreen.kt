@@ -19,8 +19,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Event
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.AlertDialog
@@ -31,18 +33,24 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.opensms.app.data.SimOption
+import dev.opensms.app.intelligence.OnDeviceEntityActionExtractor
+import dev.opensms.app.intelligence.OnDeviceSmartReplyProvider
+import dev.opensms.app.intelligence.SmartEntityAction
 import dev.opensms.app.ui.TimeFormatters
 import dev.opensms.core.model.PhishingRiskLevel
 import dev.opensms.core.model.SmsMessage
@@ -61,6 +69,14 @@ fun ConversationScreen(
     var selectedSubId by remember(activeSims) { mutableStateOf(activeSims.firstOrNull()?.subscriptionId) }
     var pendingDeleteMessage by remember { mutableStateOf<SmsMessage?>(null) }
     val newestFirst = remember(messages) { messages.sortedByDescending { it.timestampMillis } }
+    val context = LocalContext.current
+    var smartReplies by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    LaunchedEffect(newestFirst.firstOrNull()?.id, newestFirst.size) {
+        smartReplies = runCatching {
+            OnDeviceSmartReplyProvider.suggestReplies(messages)
+        }.getOrDefault(emptyList())
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
         LazyColumn(
@@ -79,6 +95,12 @@ fun ConversationScreen(
                 val hasPhishing = (msg.phishing?.riskLevel ?: PhishingRiskLevel.NONE) != PhishingRiskLevel.NONE
                 val timestampText = remember(msg.timestampMillis) {
                     TimeFormatters.formatBubbleTimestamp(msg.timestampMillis)
+                }
+                var entityActions by remember(msg.id) { mutableStateOf<List<SmartEntityAction>>(emptyList()) }
+                LaunchedEffect(msg.id) {
+                    if (msg.isIncoming) {
+                        entityActions = OnDeviceEntityActionExtractor.extractActions(context, msg)
+                    }
                 }
 
                 Column(
@@ -99,6 +121,27 @@ fun ConversationScreen(
                                     label = { Text("Copy ${otp.code}") },
                                     leadingIcon = { Icon(Icons.Outlined.ContentCopy, contentDescription = null) },
                                 )
+                            }
+                            if (entityActions.isNotEmpty()) {
+                                Spacer(Modifier.height(6.dp))
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    entityActions.forEach { action ->
+                                        AssistChip(
+                                            onClick = { runCatching { context.startActivity(action.intent) } },
+                                            label = { Text(action.label) },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Outlined.Event,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
                             }
                             if (hasPhishing) {
                                 Spacer(Modifier.height(6.dp))
@@ -157,6 +200,30 @@ fun ConversationScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if (smartReplies.isNotEmpty() && draft.isBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Outlined.AutoAwesome,
+                    contentDescription = "Smart replies",
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                smartReplies.forEach { suggestion ->
+                    SuggestionChip(
+                        onClick = { onSendReply(suggestion, selectedSubId) },
+                        label = { Text(suggestion) },
+                    )
                 }
             }
         }
