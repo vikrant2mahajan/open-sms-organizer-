@@ -290,7 +290,18 @@ private fun OpenSmsRoot(
                 messages = messages.filter { it.category == SmsCategory.TRANSACTION },
                 currency = "INR",
             )
-        }.getOrElse { ExpenseDashboard() }
+        }.getOrElse {
+            ExpenseDashboard(
+                currency = "INR",
+                currentMonthSpend = 0.0,
+                previousMonthSpend = 0.0,
+                monthOverMonthDeltaPercent = null,
+                monthlyTrend = emptyList(),
+                categoryBreakdown = emptyList(),
+                accounts = emptyList(),
+                insights = emptyList(),
+            )
+        }
     }
     val reminders = remember(messages) { messages.mapNotNull { it.reminder } }
     val backupFile = remember { File(activity.filesDir, "opensms-backup.opensms.enc") }
