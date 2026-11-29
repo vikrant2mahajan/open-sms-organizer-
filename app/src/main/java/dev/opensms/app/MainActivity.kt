@@ -87,7 +87,9 @@ class MainActivity : FragmentActivity() {
     }.toTypedArray()
 
     private fun requestSmsPermissions() {
-        smsPermissionsLauncher.launch(requiredRuntimePermissions())
+        runCatching {
+            smsPermissionsLauncher.launch(requiredRuntimePermissions())
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -98,9 +100,6 @@ class MainActivity : FragmentActivity() {
 
         lastKnownReadSms = repo.hasReadSmsPermission()
         lastKnownDefaultRole = RoleSmsHelper.isDefaultSmsApp(this)
-        if (!lastKnownReadSms) {
-            requestSmsPermissions()
-        }
 
         setContent {
             OpenSmsTheme {
@@ -111,9 +110,14 @@ class MainActivity : FragmentActivity() {
                     onCopyOtp = { code -> copySensitiveOtp(code) },
                     onRequestSmsPermissions = { requestSmsPermissions() },
                     onRequestDefaultSms = {
-                        RoleSmsHelper.createRequestDefaultSmsIntent(this)?.let {
-                            defaultSmsLauncher.launch(it)
-                        } ?: requestSmsPermissions()
+                        val intent = runCatching {
+                            RoleSmsHelper.createRequestDefaultSmsIntent(this)
+                        }.getOrNull()
+                        if (intent != null) {
+                            runCatching { defaultSmsLauncher.launch(intent) }
+                        } else {
+                            requestSmsPermissions()
+                        }
                     },
                 )
             }
@@ -175,7 +179,9 @@ private fun OpenSmsRoot(
         val loaded = withContext(Dispatchers.IO) {
             runCatching {
                 repo.syncFromTelephony { indexed, total ->
-                    syncProgress = indexed to total
+                    activity.runOnUiThread {
+                        syncProgress = indexed to total
+                    }
                 }
             }.getOrElse { emptyList() }
         }
