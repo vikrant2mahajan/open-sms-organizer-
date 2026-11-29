@@ -75,6 +75,14 @@ class EmbeddedSearchStoreTest {
             assertEquals("6363", digest.first().otpCode)
             assertTrue(digest.none { it.messageId == 8L })
             assertTrue(digest.any { it.priority == DigestPriority.FINANCIAL_ALERT && it.summary.contains("*****") })
+
+            // 8. Robust search: time-phrase stripping, brand-scoped OTP, and facet-only filtering
+            val lastMonthHdfc = planner.ask("HDFC last month", nowMillis = now)
+            assertTrue(lastMonthHdfc.messages.any { it.id == 1L })
+            val swiggyOtp = planner.ask("Swiggy OTP", nowMillis = now)
+            assertEquals("6363", swiggyOtp.answerCard?.primaryValue)
+            val facetOnly = planner.ask("", nowMillis = now, baseFilter = SearchFilter(hasOtpOnly = true))
+            assertTrue(facetOnly.messages.any { it.otp?.code == "6363" })
         }
     }
 }

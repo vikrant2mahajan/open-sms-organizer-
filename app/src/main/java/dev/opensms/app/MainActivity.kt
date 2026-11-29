@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.PersistableBundle
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -213,6 +214,15 @@ private fun OpenSmsRoot(
     val hasReadSms = remember(roleRefreshTick) { repo.hasReadSmsPermission() }
     val isDefaultSmsApp = remember(roleRefreshTick) { RoleSmsHelper.isDefaultSmsApp(activity) }
 
+    BackHandler(enabled = activeThread != null || showSearch || showSettings || selectedTab != 0) {
+        when {
+            activeThread != null -> activeThread = null
+            showSearch -> showSearch = false
+            showSettings -> showSettings = false
+            selectedTab != 0 -> selectedTab = 0
+        }
+    }
+
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -392,7 +402,11 @@ private fun OpenSmsRoot(
                 modifier = mod,
             )
             showSearch -> SearchScreen(
-                onAsk = { q -> repo.ask(q, financeLocked = financeLockEnabled) },
+                onAsk = { q, filter ->
+                    withContext(Dispatchers.IO) {
+                        repo.ask(q, financeLocked = financeLockEnabled, baseFilter = filter)
+                    }
+                },
                 onSelectMessage = { activeThread = it },
                 modifier = mod,
             )

@@ -149,11 +149,17 @@ class AndroidEmbeddedSearchStore(
 
     override fun search(filter: SearchFilter): List<SmsMessage> {
         val db = readableDatabase
-        return runCatching {
+        val primary = runCatching {
             executeSearch(db, filter, mode = indexMode)
         }.getOrElse {
-            executeSearch(db, filter, mode = SearchIndexMode.LIKE_FALLBACK)
+            return executeSearch(db, filter, mode = SearchIndexMode.LIKE_FALLBACK)
         }
+        // If FTS prefix search found nothing (e.g. mid-word, partial card digits, symbol),
+        // automatically fall back to substring LIKE search for high recall.
+        if (primary.isEmpty() && filter.query.isNotBlank() && indexMode != SearchIndexMode.LIKE_FALLBACK) {
+            return executeSearch(db, filter, mode = SearchIndexMode.LIKE_FALLBACK)
+        }
+        return primary
     }
 
     private fun executeSearch(

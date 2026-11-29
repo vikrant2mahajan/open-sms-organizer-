@@ -291,8 +291,12 @@ class OpenSmsRepository(
 
     fun search(filter: SearchFilter): List<SmsMessage> = store.search(filter)
 
-    suspend fun ask(query: String, financeLocked: Boolean = false): SearchResponse =
-        queryPlanner.ask(query, financeLocked = financeLocked)
+    suspend fun ask(
+        query: String,
+        financeLocked: Boolean = false,
+        baseFilter: SearchFilter = SearchFilter(),
+    ): SearchResponse =
+        queryPlanner.ask(query, financeLocked = financeLocked, baseFilter = baseFilter)
 
     fun expenseDashboard(): ExpenseDashboard = store.buildExpenseDashboard()
 
