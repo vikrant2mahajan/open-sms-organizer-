@@ -55,14 +55,16 @@ fun ConversationScreen(
 ) {
     var draft by remember { mutableStateOf("") }
     var selectedSubId by remember(activeSims) { mutableStateOf(activeSims.firstOrNull()?.subscriptionId) }
+    val newestFirst = remember(messages) { messages.sortedByDescending { it.timestampMillis } }
 
     Column(modifier = modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier.weight(1f),
+            reverseLayout = true,
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            items(messages, key = { it.id }) { msg ->
+            items(newestFirst, key = { it.id }) { msg ->
                 val align = if (msg.isIncoming) Alignment.Start else Alignment.End
                 val bg = if (msg.isIncoming) {
                     MaterialTheme.colorScheme.surfaceVariant
