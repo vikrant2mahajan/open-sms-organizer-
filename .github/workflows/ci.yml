@@ -1,0 +1,38 @@
+name: Open SMS CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  core-tests:
+    name: Core Engine & FTS5 Search Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run core unit tests
+        run: ./gradlew :core:model:test :core:parser:test :core:classifier:test :core:search:test :core:backup:test
+
+  android-build:
+    name: Android Debug APK Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Assemble Android Debug APK
+        run: ./gradlew :app:assembleDebug -PincludeAndroid=true
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: opensms-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
