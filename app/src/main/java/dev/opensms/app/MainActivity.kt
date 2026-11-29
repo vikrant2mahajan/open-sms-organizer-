@@ -48,7 +48,9 @@ import dev.opensms.app.ui.screens.RemindersScreen
 import dev.opensms.app.ui.screens.SearchScreen
 import dev.opensms.app.ui.screens.SettingsScreen
 import dev.opensms.app.ui.theme.OpenSmsTheme
+import dev.opensms.core.model.SmsCategory
 import dev.opensms.core.model.SmsMessage
+import dev.opensms.core.search.ExpenseDashboardBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -67,7 +69,7 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val repo = OpenSmsRepository(applicationContext)
-        HygieneWorker.schedule(applicationContext)
+        runCatching { HygieneWorker.schedule(applicationContext) }
 
         setContent {
             OpenSmsTheme {
@@ -118,19 +120,27 @@ private fun OpenSmsRoot(
     var hygienePolicy by remember { mutableStateOf(repo.getHygienePolicy()) }
     val isDefaultSmsApp = remember(roleRefreshTick) { RoleSmsHelper.isDefaultSmsApp(activity) }
 
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
     LaunchedEffect(roleRefreshTick) {
         val loaded = withContext(Dispatchers.IO) {
-            repo.syncFromTelephony { indexed, total ->
-                syncProgress = indexed to total
-            }
+            runCatching {
+                repo.syncFromTelephony { indexed, total ->
+                    syncProgress = indexed to total
+                }
+            }.getOrElse { emptyList() }
         }
         messages = loaded
         syncProgress = null
     }
 
-    val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
-    val dashboard = remember(messages) { repo.expenseDashboard() }
+    val dashboard = remember(messages) {
+        ExpenseDashboardBuilder.build(
+            messages = messages.filter { it.category == SmsCategory.TRANSACTION },
+            currency = "INR",
+        )
+    }
     val reminders = remember(messages) { messages.mapNotNull { it.reminder } }
     val backupFile = remember { File(activity.filesDir, "opensms-backup.opensms.enc") }
 

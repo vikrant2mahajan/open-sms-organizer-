@@ -23,6 +23,7 @@ dependencyResolutionManagement {
         mavenCentral()
         if (hasAndroidSdk) {
             google()
+            maven { url = uri("https://jitpack.io") }
         }
     }
 }

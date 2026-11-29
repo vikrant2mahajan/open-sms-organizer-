@@ -3,8 +3,8 @@ package dev.opensms.app.data
 import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
-import android.database.sqlite.SQLiteDatabase
-import android.database.sqlite.SQLiteOpenHelper
+import io.requery.android.database.sqlite.SQLiteDatabase
+import io.requery.android.database.sqlite.SQLiteOpenHelper
 import dev.opensms.core.model.DigestCard
 import dev.opensms.core.model.ExpenseCategory
 import dev.opensms.core.model.ExpenseDashboard
@@ -23,24 +23,97 @@ import dev.opensms.core.search.EmbeddedSearchSchema
 import dev.opensms.core.search.EmbeddedSearchStore
 import dev.opensms.core.search.ExpenseDashboardBuilder
 
+enum class SearchIndexMode {
+    FTS5,
+    FTS4,
+    LIKE_FALLBACK,
+}
+
 /**
- * Android-native SQLite + FTS5 (BM25) + B-tree faceted embedded search store.
- * Uses Android's built-in SQLite engine directly (zero JDBC driver overhead) with the
- * exact same [EmbeddedSearchSchema] verified by JVM integration tests.
+ * Android-native SQLite 3.49+ embedded search store backed by requery/sqlite-android
+ * with 3-tier automatic fallback:
+ *  1. FTS5 + BM25 relevance ranking (primary via bundled SQLite 3.49+)
+ *  2. FTS4 full-text index (automatic fallback if FTS5 is unavailable)
+ *  3. Parameterized SQL LIKE across all indexed columns (guaranteed fallback)
  */
 class AndroidEmbeddedSearchStore(
     context: Context,
     dbName: String = "opensms_index.db",
 ) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION), EmbeddedSearchStore {
 
+    @Volatile
+    var indexMode: SearchIndexMode = SearchIndexMode.FTS5
+        private set
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        runCatching { db.execSQL("PRAGMA recursive_triggers = ON") }
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
-        EmbeddedSearchSchema.statements.forEach { sql -> db.execSQL(sql) }
+        // Create base table and all B-tree faceted indexes first.
+        EmbeddedSearchSchema.statements
+            .filterNot { it.contains("fts5", ignoreCase = true) || it.contains("sms_fts", ignoreCase = true) }
+            .forEach { sql -> db.execSQL(sql) }
+
+        // Tier 1: Try FTS5 + BM25 (full EmbeddedSearchSchema).
+        val fts5Ok = runCatching {
+            EmbeddedSearchSchema.statements
+                .filter { it.contains("fts5", ignoreCase = true) || it.contains("sms_fts", ignoreCase = true) }
+                .forEach { sql -> db.execSQL(sql) }
+            true
+        }.getOrElse {
+            dropFtsObjects(db)
+            false
+        }
+        if (fts5Ok) {
+            indexMode = SearchIndexMode.FTS5
+            return
+        }
+
+        // Tier 2: Fallback to FTS4.
+        val fts4Ok = runCatching {
+            ANDROID_FTS4_STATEMENTS.forEach { sql -> db.execSQL(sql) }
+            true
+        }.getOrElse {
+            dropFtsObjects(db)
+            false
+        }
+        indexMode = if (fts4Ok) SearchIndexMode.FTS4 else SearchIndexMode.LIKE_FALLBACK
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        indexMode = runCatching {
+            db.rawQuery(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sms_fts'",
+                null,
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    SearchIndexMode.LIKE_FALLBACK
+                } else {
+                    val ddl = cursor.getString(0).orEmpty()
+                    when {
+                        ddl.contains("fts5", ignoreCase = true) -> SearchIndexMode.FTS5
+                        ddl.contains("fts4", ignoreCase = true) -> SearchIndexMode.FTS4
+                        else -> SearchIndexMode.LIKE_FALLBACK
+                    }
+                }
+            }
+        }.getOrDefault(SearchIndexMode.LIKE_FALLBACK)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS sms_fts")
-        db.execSQL("DROP TABLE IF EXISTS sms_documents")
+        dropFtsObjects(db)
+        runCatching { db.execSQL("DROP TABLE IF EXISTS sms_documents") }
         onCreate(db)
+    }
+
+    private fun dropFtsObjects(db: SQLiteDatabase) {
+        runCatching { db.execSQL("DROP TRIGGER IF EXISTS sms_documents_ai") }
+        runCatching { db.execSQL("DROP TRIGGER IF EXISTS sms_documents_ad") }
+        runCatching { db.execSQL("DROP TRIGGER IF EXISTS sms_documents_au") }
+        runCatching { db.execSQL("DROP TABLE IF EXISTS sms_fts") }
     }
 
     override fun upsert(message: SmsMessage) = upsertAll(listOf(message))
@@ -75,44 +148,75 @@ class AndroidEmbeddedSearchStore(
     }
 
     override fun search(filter: SearchFilter): List<SmsMessage> {
-        val (whereClause, args, useFts) = buildWhere(filter)
+        val db = readableDatabase
+        return runCatching {
+            executeSearch(db, filter, mode = indexMode)
+        }.getOrElse {
+            executeSearch(db, filter, mode = SearchIndexMode.LIKE_FALLBACK)
+        }
+    }
+
+    private fun executeSearch(
+        db: SQLiteDatabase,
+        filter: SearchFilter,
+        mode: SearchIndexMode,
+    ): List<SmsMessage> {
+        val (whereClause, args, useFts) = buildWhere(filter, mode != SearchIndexMode.LIKE_FALLBACK)
         val sql = buildString {
-            if (useFts) {
-                append("SELECT d.* FROM sms_documents d JOIN sms_fts f ON f.rowid = d.id ")
-            } else {
-                append("SELECT d.* FROM sms_documents d ")
+            when {
+                useFts && mode == SearchIndexMode.FTS5 ->
+                    append("SELECT d.* FROM sms_documents d JOIN sms_fts f ON f.rowid = d.id ")
+                useFts && mode == SearchIndexMode.FTS4 ->
+                    append("SELECT d.* FROM sms_documents d JOIN sms_fts f ON f.docid = d.id ")
+                else ->
+                    append("SELECT d.* FROM sms_documents d ")
             }
             if (whereClause.isNotEmpty()) append("WHERE ").append(whereClause).append(' ')
-            if (useFts) {
-                append("ORDER BY bm25(sms_fts), d.timestamp_millis DESC ")
+            if (useFts && mode == SearchIndexMode.FTS5) {
+                append("ORDER BY bm25(sms_fts), d.timestamp_millis DESC LIMIT ?")
             } else {
-                append("ORDER BY d.timestamp_millis DESC ")
+                append("ORDER BY d.timestamp_millis DESC LIMIT ?")
             }
-            append("LIMIT ?")
         }
         val allArgs = (args + filter.limit.toString()).toTypedArray()
         val out = mutableListOf<SmsMessage>()
-        readableDatabase.rawQuery(sql, allArgs).use { c ->
+        db.rawQuery(sql, allArgs).use { c ->
             while (c.moveToNext()) out += c.toSmsMessage()
         }
         return out
     }
 
     override fun sumDebits(filter: SearchFilter): Pair<Double, List<Long>> {
-        val (whereClause, args, useFts) = buildWhere(filter)
+        val db = readableDatabase
+        return runCatching {
+            executeSumDebits(db, filter, mode = indexMode)
+        }.getOrElse {
+            executeSumDebits(db, filter, mode = SearchIndexMode.LIKE_FALLBACK)
+        }
+    }
+
+    private fun executeSumDebits(
+        db: SQLiteDatabase,
+        filter: SearchFilter,
+        mode: SearchIndexMode,
+    ): Pair<Double, List<Long>> {
+        val (whereClause, args, useFts) = buildWhere(filter, mode != SearchIndexMode.LIKE_FALLBACK)
         val extra = "d.tx_type IN ('DEBIT', 'ATM_WITHDRAWAL', 'AUTOPAY_MANDATE') AND d.tx_is_self_transfer = 0 AND d.tx_amount IS NOT NULL"
         val combined = if (whereClause.isEmpty()) extra else "($whereClause) AND $extra"
         val sql = buildString {
-            if (useFts) {
-                append("SELECT d.id, d.tx_amount FROM sms_documents d JOIN sms_fts f ON f.rowid = d.id ")
-            } else {
-                append("SELECT d.id, d.tx_amount FROM sms_documents d ")
+            when {
+                useFts && mode == SearchIndexMode.FTS5 ->
+                    append("SELECT d.id, d.tx_amount FROM sms_documents d JOIN sms_fts f ON f.rowid = d.id ")
+                useFts && mode == SearchIndexMode.FTS4 ->
+                    append("SELECT d.id, d.tx_amount FROM sms_documents d JOIN sms_fts f ON f.docid = d.id ")
+                else ->
+                    append("SELECT d.id, d.tx_amount FROM sms_documents d ")
             }
             append("WHERE ").append(combined).append(" ORDER BY d.timestamp_millis DESC")
         }
         var total = 0.0
         val ids = mutableListOf<Long>()
-        readableDatabase.rawQuery(sql, args.toTypedArray()).use { c ->
+        db.rawQuery(sql, args.toTypedArray()).use { c ->
             while (c.moveToNext()) {
                 ids += c.getLong(0)
                 total += c.getDouble(1)
@@ -142,21 +246,29 @@ class AndroidEmbeddedSearchStore(
         return DigestPrioritizer.build(recent, nowMillis, maxItems, maskFinanceAmounts, dismissedIds)
     }
 
-    private fun buildWhere(filter: SearchFilter): Triple<String, List<String>, Boolean> {
+    private fun buildWhere(filter: SearchFilter, useFtsIndex: Boolean): Triple<String, List<String>, Boolean> {
         val clauses = mutableListOf<String>()
         val args = mutableListOf<String>()
         var useFts = false
 
-        val cleanQuery = filter.query.trim()
+        val tokens = filter.query.trim()
             .replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
             .split(Regex("""\s+"""))
             .filter { it.isNotBlank() }
-            .joinToString(" ") { "$it*" }
 
-        if (cleanQuery.isNotEmpty()) {
-            useFts = true
-            clauses += "sms_fts MATCH ?"
-            args += cleanQuery
+        if (tokens.isNotEmpty()) {
+            if (useFtsIndex) {
+                useFts = true
+                clauses += "sms_fts MATCH ?"
+                args += tokens.joinToString(" ") { "$it*" }
+            } else {
+                // Tier-2 fallback: parameterized LIKE across all searchable columns when FTS is unavailable.
+                for (token in tokens) {
+                    val pattern = "%$token%"
+                    clauses += "(d.body LIKE ? OR coalesce(d.contact_name,'') LIKE ? OR d.address LIKE ? OR d.normalized_entity LIKE ? OR coalesce(d.tx_merchant,'') LIKE ? OR coalesce(d.tx_institution,'') LIKE ? OR coalesce(d.reminder_title,'') LIKE ? OR coalesce(d.reminder_ref,'') LIKE ?)"
+                    repeat(8) { args += pattern }
+                }
+            }
         }
         if (filter.categories.isNotEmpty()) {
             clauses += "d.category IN (${filter.categories.joinToString(",") { "?" }})"
@@ -314,6 +426,41 @@ class AndroidEmbeddedSearchStore(
     }
 
     companion object {
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 3
+
+        private val ANDROID_FTS4_STATEMENTS: List<String> = listOf(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS sms_fts USING fts4(
+                body,
+                contact_name,
+                address,
+                normalized_entity,
+                tx_merchant,
+                tx_institution,
+                reminder_title,
+                reminder_ref,
+                tokenize=unicode61
+            )
+            """.trimIndent(),
+            """
+            CREATE TRIGGER IF NOT EXISTS sms_documents_ai AFTER INSERT ON sms_documents BEGIN
+                DELETE FROM sms_fts WHERE docid = new.id;
+                INSERT INTO sms_fts(docid, body, contact_name, address, normalized_entity, tx_merchant, tx_institution, reminder_title, reminder_ref)
+                VALUES (new.id, new.body, coalesce(new.contact_name,''), new.address, new.normalized_entity, coalesce(new.tx_merchant,''), coalesce(new.tx_institution,''), coalesce(new.reminder_title,''), coalesce(new.reminder_ref,''));
+            END
+            """.trimIndent(),
+            """
+            CREATE TRIGGER IF NOT EXISTS sms_documents_ad AFTER DELETE ON sms_documents BEGIN
+                DELETE FROM sms_fts WHERE docid = old.id;
+            END
+            """.trimIndent(),
+            """
+            CREATE TRIGGER IF NOT EXISTS sms_documents_au AFTER UPDATE ON sms_documents BEGIN
+                DELETE FROM sms_fts WHERE docid = old.id;
+                INSERT INTO sms_fts(docid, body, contact_name, address, normalized_entity, tx_merchant, tx_institution, reminder_title, reminder_ref)
+                VALUES (new.id, new.body, coalesce(new.contact_name,''), new.address, new.normalized_entity, coalesce(new.tx_merchant,''), coalesce(new.tx_institution,''), coalesce(new.reminder_title,''), coalesce(new.reminder_ref,''));
+            END
+            """.trimIndent(),
+        )
     }
 }
