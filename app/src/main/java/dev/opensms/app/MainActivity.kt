@@ -12,7 +12,7 @@ import android.os.Bundle
 import android.os.PersistableBundle
 import android.provider.Settings
 import androidx.core.content.ContextCompat
-import androidx.activity.compose.BackHandler
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -55,6 +55,7 @@ import dev.opensms.app.ui.screens.RemindersScreen
 import dev.opensms.app.ui.screens.SearchScreen
 import dev.opensms.app.ui.screens.SettingsScreen
 import dev.opensms.app.ui.theme.OpenSmsTheme
+import dev.opensms.core.model.ExpenseDashboard
 import dev.opensms.core.model.SmsCategory
 import dev.opensms.core.model.SmsMessage
 import dev.opensms.core.search.ExpenseDashboardBuilder
@@ -67,6 +68,18 @@ class MainActivity : FragmentActivity() {
     private var roleRefreshTick by mutableIntStateOf(0)
     private var lastKnownReadSms = false
     private var lastKnownDefaultRole = false
+    private var onNavigateBackHandler: (() -> Boolean)? = null
+
+    private val backPressedCallback = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+            val handled = onNavigateBackHandler?.invoke() == true
+            if (!handled) {
+                isEnabled = false
+                onBackPressedDispatcher.onBackPressed()
+                isEnabled = true
+            }
+        }
+    }
 
     private val defaultSmsLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -135,6 +148,20 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        onBackPressedDispatcher.addCallback(this, backPressedCallback)
+
+        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val trace = throwable.stackTraceToString().take(2000)
+                getSharedPreferences("opensms_prefs", MODE_PRIVATE)
+                    .edit()
+                    .putString("last_crash_trace", trace)
+                    .commit()
+            }
+            defaultHandler?.uncaughtException(thread, throwable)
+        }
+
         val repo = OpenSmsRepository(applicationContext)
         runCatching { HygieneWorker.schedule(applicationContext) }
 
@@ -147,6 +174,7 @@ class MainActivity : FragmentActivity() {
                     activity = this,
                     repo = repo,
                     roleRefreshTick = roleRefreshTick,
+                    onRegisterBackHandler = { handler -> onNavigateBackHandler = handler },
                     onCopyOtp = { code -> copySensitiveOtp(code) },
                     onRequestSmsPermissions = { requestSmsPermissions() },
                     onOpenAppSettings = { openAppSettings() },
@@ -198,6 +226,7 @@ private fun OpenSmsRoot(
     activity: FragmentActivity,
     repo: OpenSmsRepository,
     roleRefreshTick: Int,
+    onRegisterBackHandler: ((() -> Boolean)?) -> Unit,
     onCopyOtp: (String) -> Unit,
     onRequestSmsPermissions: () -> Unit,
     onOpenAppSettings: () -> Unit,
@@ -214,12 +243,27 @@ private fun OpenSmsRoot(
     val hasReadSms = remember(roleRefreshTick) { repo.hasReadSmsPermission() }
     val isDefaultSmsApp = remember(roleRefreshTick) { RoleSmsHelper.isDefaultSmsApp(activity) }
 
-    BackHandler(enabled = activeThread != null || showSearch || showSettings || selectedTab != 0) {
-        when {
-            activeThread != null -> activeThread = null
-            showSearch -> showSearch = false
-            showSettings -> showSettings = false
-            selectedTab != 0 -> selectedTab = 0
+    LaunchedEffect(activeThread, showSearch, showSettings, selectedTab) {
+        onRegisterBackHandler {
+            when {
+                activeThread != null -> {
+                    activeThread = null
+                    true
+                }
+                showSearch -> {
+                    showSearch = false
+                    true
+                }
+                showSettings -> {
+                    showSettings = false
+                    true
+                }
+                selectedTab != 0 -> {
+                    selectedTab = 0
+                    true
+                }
+                else -> false
+            }
         }
     }
 
@@ -241,10 +285,12 @@ private fun OpenSmsRoot(
     }
 
     val dashboard = remember(messages) {
-        ExpenseDashboardBuilder.build(
-            messages = messages.filter { it.category == SmsCategory.TRANSACTION },
-            currency = "INR",
-        )
+        runCatching {
+            ExpenseDashboardBuilder.build(
+                messages = messages.filter { it.category == SmsCategory.TRANSACTION },
+                currency = "INR",
+            )
+        }.getOrElse { ExpenseDashboard() }
     }
     val reminders = remember(messages) { messages.mapNotNull { it.reminder } }
     val backupFile = remember { File(activity.filesDir, "opensms-backup.opensms.enc") }
