@@ -1,4 +1,3 @@
-plugins {
-    alias(libs.plugins.kotlin.jvm) apply false
-    alias(libs.plugins.kotlin.serialization) apply false
-}
+// Plugins are declared per-subproject so JVM-only :core modules build cleanly
+// without Android SDK/AGP on the root buildscript classpath.
+
