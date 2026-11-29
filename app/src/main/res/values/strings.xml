@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Open SMS</string>
+    <string name="widget_digest_description">Prioritized SMS Digest with 1-tap OTP copy and safe dismiss</string>
+</resources>
