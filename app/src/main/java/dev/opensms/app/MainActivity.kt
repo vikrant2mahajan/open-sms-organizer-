@@ -4,10 +4,13 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -72,23 +75,59 @@ class MainActivity : FragmentActivity() {
 
     private val smsPermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) {
-        roleRefreshTick++
+    ) { results ->
+        val granted = results[Manifest.permission.READ_SMS] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            roleRefreshTick++
+        } else {
+            // Android 13-15 may silently deny READ_SMS for sideloaded APKs;
+            // fall back to the system Default SMS App (ROLE_SMS) dialog or App Settings.
+            val roleIntent = runCatching {
+                RoleSmsHelper.createRequestDefaultSmsIntent(this)
+            }.getOrNull()
+            if (roleIntent != null) {
+                runCatching { defaultSmsLauncher.launch(roleIntent) }
+                    .onFailure { openAppSettings() }
+            } else {
+                openAppSettings()
+            }
+        }
     }
 
     private fun requiredRuntimePermissions(): Array<String> = buildList {
         add(Manifest.permission.READ_SMS)
         add(Manifest.permission.READ_CONTACTS)
-        add(Manifest.permission.SEND_SMS)
-        add(Manifest.permission.RECEIVE_SMS)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             add(Manifest.permission.POST_NOTIFICATIONS)
         }
     }.toTypedArray()
 
+    private fun openAppSettings() {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null),
+            )
+            startActivity(intent)
+        }
+    }
+
     private fun requestSmsPermissions() {
+        val intent = runCatching {
+            RoleSmsHelper.createRequestDefaultSmsIntent(this)
+        }.getOrNull()
+        // If user already denied READ_SMS (or Android restricted sideloaded SMS),
+        // shouldShowRequestPermissionRationale is false after first denial;
+        // try runtime request first, and callback automatically falls back to ROLE_SMS / App Settings.
         runCatching {
             smsPermissionsLauncher.launch(requiredRuntimePermissions())
+        }.onFailure {
+            if (intent != null) {
+                runCatching { defaultSmsLauncher.launch(intent) }.onFailure { openAppSettings() }
+            } else {
+                openAppSettings()
+            }
         }
     }
 
@@ -109,6 +148,7 @@ class MainActivity : FragmentActivity() {
                     roleRefreshTick = roleRefreshTick,
                     onCopyOtp = { code -> copySensitiveOtp(code) },
                     onRequestSmsPermissions = { requestSmsPermissions() },
+                    onOpenAppSettings = { openAppSettings() },
                     onRequestDefaultSms = {
                         val intent = runCatching {
                             RoleSmsHelper.createRequestDefaultSmsIntent(this)
@@ -159,6 +199,7 @@ private fun OpenSmsRoot(
     roleRefreshTick: Int,
     onCopyOtp: (String) -> Unit,
     onRequestSmsPermissions: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     onRequestDefaultSms: () -> Unit,
 ) {
     var messages by remember { mutableStateOf<List<SmsMessage>>(emptyList()) }
@@ -361,6 +402,7 @@ private fun OpenSmsRoot(
                 isDefaultSmsApp = isDefaultSmsApp,
                 syncProgress = syncProgress,
                 onRequestSmsPermissions = onRequestSmsPermissions,
+                onOpenAppSettings = onOpenAppSettings,
                 onRequestDefaultSms = onRequestDefaultSms,
                 onCopyOtp = { code ->
                     onCopyOtp(code)

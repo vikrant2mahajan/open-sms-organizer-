@@ -33,6 +33,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,6 +56,7 @@ fun InboxScreen(
     isDefaultSmsApp: Boolean = true,
     syncProgress: Pair<Int, Int>? = null,
     onRequestSmsPermissions: () -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
     onRequestDefaultSms: () -> Unit = {},
     onCopyOtp: (String) -> Unit,
     onSelectMessage: (SmsMessage) -> Unit,
@@ -78,20 +80,24 @@ fun InboxScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 6.dp),
             ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                        Text("Preview Mode (7 sample SMS)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "Grant SMS permission to import & index all your real SMS locally.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    Button(onClick = onRequestSmsPermissions) {
-                        Text("Grant SMS")
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text("Preview Mode (7 sample SMS)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Grant SMS permission or set Open SMS as default to import & index all your real SMS locally.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onRequestSmsPermissions) {
+                            Text("Grant SMS")
+                        }
+                        TextButton(onClick = onRequestDefaultSms) {
+                            Text("Set Default")
+                        }
+                        TextButton(onClick = onOpenAppSettings) {
+                            Text("App Settings")
+                        }
                     }
                 }
             }
