@@ -371,7 +371,7 @@ fun InboxScreen(
                                 )
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    text = card.actionLabel,
+                                    text = card.actionLabel ?: "Open",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.primary,
