@@ -95,7 +95,7 @@ class OpenSmsRepository(
                 batch += enricher.enrich(
                     id = cursor.getLong(idxId),
                     threadId = cursor.getLong(idxThread),
-                    address = addr,
+                    rawAddress = addr,
                     contactName = contactName,
                     body = cursor.getString(idxBody).orEmpty(),
                     timestampMillis = cursor.getLong(idxDate),
@@ -171,7 +171,7 @@ class OpenSmsRepository(
         val outgoing = enricher.enrich(
             id = now,
             threadId = threadId,
-            address = address,
+            rawAddress = address,
             contactName = null,
             body = trimmed,
             timestampMillis = now,
@@ -256,7 +256,7 @@ class OpenSmsRepository(
             enricher.enrich(
                 id = rec.timestampMillis + idx + 1,
                 threadId = rec.address.hashCode().toLong(),
-                address = rec.address,
+                rawAddress = rec.address,
                 contactName = null,
                 body = rec.body,
                 timestampMillis = rec.timestampMillis,

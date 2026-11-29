@@ -36,7 +36,7 @@ class SmsReceiver : BroadcastReceiver() {
         val enriched = enricher.enrich(
             id = id,
             threadId = sender.hashCode().toLong(),
-            address = sender,
+            rawAddress = sender,
             contactName = null,
             body = body,
             timestampMillis = timestamp,
