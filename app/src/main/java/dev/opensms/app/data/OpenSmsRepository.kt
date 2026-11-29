@@ -60,6 +60,83 @@ class OpenSmsRepository(
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
             PackageManager.PERMISSION_GRANTED
 
+    fun hasReadContactsPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    fun queryContacts(query: String, limit: Int = 25): List<ContactEntry> {
+        if (!hasReadContactsPermission()) return emptyList()
+        val trimmed = query.trim()
+        val results = mutableListOf<ContactEntry>()
+        val seenNumbers = mutableSetOf<String>()
+        runCatching {
+            val projection = arrayOf(
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER,
+            )
+            val selection: String?
+            val selectionArgs: Array<String>?
+            if (trimmed.isNotEmpty()) {
+                selection = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ? OR ${ContactsContract.CommonDataKinds.Phone.NUMBER} LIKE ?"
+                val like = "%$trimmed%"
+                selectionArgs = arrayOf(like, like)
+            } else {
+                selection = null
+                selectionArgs = null
+            }
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC",
+            )?.use { cursor ->
+                val idxName = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val idxNum = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (cursor.moveToNext() && results.size < limit) {
+                    val name = if (idxName >= 0) cursor.getString(idxName).orEmpty().trim() else ""
+                    val rawNumber = if (idxNum >= 0) cursor.getString(idxNum).orEmpty().trim() else ""
+                    if (name.isBlank() || rawNumber.isBlank()) continue
+                    val normalized = rawNumber.filter { it.isDigit() || it == '+' }
+                    if (normalized.isNotBlank() && seenNumbers.add(normalized)) {
+                        results += ContactEntry(name = name, phoneNumber = rawNumber)
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    fun getAppearanceSettings(): AppAppearanceSettings {
+        val theme = prefs.getString(KEY_THEME_MODE, null)
+            ?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
+            ?: ThemeMode.SYSTEM
+        val font = prefs.getString(KEY_FONT_SCALE, null)
+            ?.let { runCatching { FontScalePreset.valueOf(it) }.getOrNull() }
+            ?: FontScalePreset.MEDIUM
+        val swipeRight = prefs.getString(KEY_SWIPE_RIGHT, null)
+            ?.let { runCatching { SwipeAction.valueOf(it) }.getOrNull() }
+            ?: SwipeAction.ARCHIVE
+        val swipeLeft = prefs.getString(KEY_SWIPE_LEFT, null)
+            ?.let { runCatching { SwipeAction.valueOf(it) }.getOrNull() }
+            ?: SwipeAction.DELETE
+        return AppAppearanceSettings(
+            themeMode = theme,
+            fontScale = font,
+            swipeRightAction = swipeRight,
+            swipeLeftAction = swipeLeft,
+        )
+    }
+
+    fun saveAppearanceSettings(settings: AppAppearanceSettings) {
+        prefs.edit()
+            .putString(KEY_THEME_MODE, settings.themeMode.name)
+            .putString(KEY_FONT_SCALE, settings.fontScale.name)
+            .putString(KEY_SWIPE_RIGHT, settings.swipeRightAction.name)
+            .putString(KEY_SWIPE_LEFT, settings.swipeLeftAction.name)
+            .apply()
+    }
+
     fun indexModeName(): String = store.indexMode.name
 
     fun getActiveSims(): List<SimOption> = runCatching {
@@ -512,12 +589,21 @@ class OpenSmsRepository(
             .apply()
     }
 
-    fun runHygieneCleanup(nowMillis: Long = System.currentTimeMillis()): Int {
+    fun previewHygieneCleanupCount(
+        policy: HygienePolicy = getHygienePolicy(),
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Int {
+        val all = store.search(SearchFilter(limit = 5000))
+        return SmsHygieneEngine.findCleanupCandidates(all, policy, nowMillis).size
+    }
+
+    fun runHygieneCleanup(nowMillis: Long = System.currentTimeMillis()): HygieneRunResult {
         val policy = getHygienePolicy()
         val all = store.search(SearchFilter(limit = 5000))
         val candidates = SmsHygieneEngine.findCleanupCandidates(all, policy, nowMillis)
-        candidates.forEach { deleteMessagePermanently(it.messageId) }
-        return candidates.size
+        var systemRows = 0
+        candidates.forEach { systemRows += deleteMessagePermanently(it.messageId) }
+        return HygieneRunResult(removedCount = candidates.size, systemDeletedRows = systemRows)
     }
 
     fun exportEncryptedBackup(passphrase: CharArray, outFile: File): Int {
@@ -603,5 +689,9 @@ class OpenSmsRepository(
         private const val KEY_HYGIENE_OTP_HOURS = "hygiene_otp_hours"
         private const val KEY_HYGIENE_PROMO_DAYS = "hygiene_promo_days"
         private const val KEY_HYGIENE_SPAM_DAYS = "hygiene_spam_days"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_FONT_SCALE = "font_scale"
+        private const val KEY_SWIPE_RIGHT = "swipe_right_action"
+        private const val KEY_SWIPE_LEFT = "swipe_left_action"
     }
 }

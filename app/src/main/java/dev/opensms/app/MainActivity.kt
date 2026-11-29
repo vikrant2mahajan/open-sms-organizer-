@@ -20,6 +20,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -27,8 +28,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
@@ -43,14 +48,17 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -63,8 +71,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import dev.opensms.app.data.AppAppearanceSettings
+import dev.opensms.app.data.ContactEntry
 import dev.opensms.app.data.HygieneWorker
 import dev.opensms.app.data.OpenSmsRepository
 import dev.opensms.app.data.SimOption
@@ -78,6 +90,7 @@ import dev.opensms.app.ui.screens.RemindersScreen
 import dev.opensms.app.ui.screens.SearchScreen
 import dev.opensms.app.ui.screens.SettingsScreen
 import dev.opensms.app.ui.theme.OpenSmsTheme
+import dev.opensms.core.classifier.SmsHygieneEngine
 import dev.opensms.core.model.ExpenseDashboard
 import dev.opensms.core.model.SmsCategory
 import dev.opensms.core.model.SmsMessage
@@ -90,6 +103,7 @@ import java.io.File
 class MainActivity : FragmentActivity() {
     private var roleRefreshTick by mutableIntStateOf(0)
     private var lastKnownReadSms = false
+    private var lastKnownReadContacts = false
     private var lastKnownDefaultRole = false
     private var onNavigateBackHandler: (() -> Boolean)? = null
     private var pendingComposeRecipient by mutableStateOf<String?>(null)
@@ -121,6 +135,16 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.StartActivityForResult(),
     ) {
         roleRefreshTick++
+    }
+
+    private val contactsPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            roleRefreshTick++
+        } else {
+            openAppSettings()
+        }
     }
 
     private val smsPermissionsLauncher = registerForActivityResult(
@@ -203,14 +227,24 @@ class MainActivity : FragmentActivity() {
         runCatching { HygieneWorker.schedule(applicationContext) }
 
         lastKnownReadSms = repo.hasReadSmsPermission()
+        lastKnownReadContacts = repo.hasReadContactsPermission()
         lastKnownDefaultRole = RoleSmsHelper.isDefaultSmsApp(this)
         handleIncomingIntent(intent)
 
         setContent {
-            OpenSmsTheme {
+            var appearance by remember { mutableStateOf(repo.getAppearanceSettings()) }
+            OpenSmsTheme(
+                themeMode = appearance.themeMode,
+                fontScale = appearance.fontScale,
+            ) {
                 OpenSmsRoot(
                     activity = this,
                     repo = repo,
+                    appearance = appearance,
+                    onUpdateAppearance = { updated ->
+                        appearance = updated
+                        repo.saveAppearanceSettings(updated)
+                    },
                     roleRefreshTick = roleRefreshTick,
                     initialComposeRecipient = pendingComposeRecipient,
                     initialComposeBody = pendingComposeBody,
@@ -223,6 +257,10 @@ class MainActivity : FragmentActivity() {
                     onRegisterBackHandler = { handler -> onNavigateBackHandler = handler },
                     onCopyOtp = { code -> copySensitiveOtp(code) },
                     onRequestSmsPermissions = { requestSmsPermissions() },
+                    onRequestContactsPermission = {
+                        runCatching { contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS) }
+                            .onFailure { openAppSettings() }
+                    },
                     onOpenAppSettings = { openAppSettings() },
                     onRequestDefaultSms = {
                         val intent = runCatching {
@@ -289,9 +327,14 @@ class MainActivity : FragmentActivity() {
             this,
             Manifest.permission.READ_SMS,
         ) == PackageManager.PERMISSION_GRANTED
+        val nowReadContacts = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_CONTACTS,
+        ) == PackageManager.PERMISSION_GRANTED
         val nowDefaultRole = RoleSmsHelper.isDefaultSmsApp(this)
-        if (nowReadSms != lastKnownReadSms || nowDefaultRole != lastKnownDefaultRole) {
+        if (nowReadSms != lastKnownReadSms || nowReadContacts != lastKnownReadContacts || nowDefaultRole != lastKnownDefaultRole) {
             lastKnownReadSms = nowReadSms
+            lastKnownReadContacts = nowReadContacts
             lastKnownDefaultRole = nowDefaultRole
             roleRefreshTick++
         }
@@ -315,6 +358,8 @@ class MainActivity : FragmentActivity() {
 private fun OpenSmsRoot(
     activity: FragmentActivity,
     repo: OpenSmsRepository,
+    appearance: AppAppearanceSettings,
+    onUpdateAppearance: (AppAppearanceSettings) -> Unit,
     roleRefreshTick: Int,
     initialComposeRecipient: String?,
     initialComposeBody: String,
@@ -323,6 +368,7 @@ private fun OpenSmsRoot(
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit,
     onCopyOtp: (String) -> Unit,
     onRequestSmsPermissions: () -> Unit,
+    onRequestContactsPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onRequestDefaultSms: () -> Unit,
 ) {
@@ -340,8 +386,12 @@ private fun OpenSmsRoot(
     var financeLockEnabled by remember { mutableStateOf(repo.isFinanceBiometricEnabled()) }
     var hygienePolicy by remember { mutableStateOf(repo.getHygienePolicy()) }
     val hasReadSms = remember(roleRefreshTick) { repo.hasReadSmsPermission() }
+    val hasReadContacts = remember(roleRefreshTick) { repo.hasReadContactsPermission() }
     val isDefaultSmsApp = remember(roleRefreshTick) { RoleSmsHelper.isDefaultSmsApp(activity) }
     val activeSims = remember(roleRefreshTick) { repo.getActiveSims() }
+    val hygieneEligibleCount = remember(messages, hygienePolicy) {
+        runCatching { SmsHygieneEngine.findCleanupCandidates(messages, hygienePolicy).size }.getOrDefault(0)
+    }
 
     LaunchedEffect(initialComposeRecipient, initialComposeBody) {
         if (!initialComposeRecipient.isNullOrBlank()) {
@@ -601,10 +651,15 @@ private fun OpenSmsRoot(
                 )
             }
             showSettings -> SettingsScreen(
-                isDefaultSmsApp = RoleSmsHelper.isDefaultSmsApp(activity),
+                isDefaultSmsApp = isDefaultSmsApp,
+                hasReadContacts = hasReadContacts,
                 financeLockEnabled = financeLockEnabled,
+                appearance = appearance,
                 hygienePolicy = hygienePolicy,
+                hygieneEligibleCount = hygieneEligibleCount,
                 onRequestDefaultSms = onRequestDefaultSms,
+                onRequestContactsPermission = onRequestContactsPermission,
+                onUpdateAppearance = onUpdateAppearance,
                 onToggleFinanceLock = { enabled ->
                     financeLockEnabled = enabled
                     repo.setFinanceBiometricEnabled(enabled)
@@ -612,6 +667,23 @@ private fun OpenSmsRoot(
                 onUpdateHygienePolicy = { policy ->
                     hygienePolicy = policy
                     repo.saveHygienePolicy(policy)
+                },
+                onRunAutoCleanNow = {
+                    scope.launch {
+                        val (result, refreshed) = withContext(Dispatchers.IO) {
+                            val r = repo.runHygieneCleanup()
+                            r to repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                        }
+                        messages = refreshed
+                        val feedback = when {
+                            result.removedCount == 0 -> "Nothing to clean"
+                            result.systemDeletedRows > 0 || isDefaultSmsApp ->
+                                "Cleaned ${result.removedCount} message${if (result.removedCount == 1) "" else "s"}"
+                            else ->
+                                "Removed ${result.removedCount} from index (set Open SMS as default to delete from system SMS)"
+                        }
+                        snackbarHostState.showSnackbar(feedback)
+                    }
                 },
                 onExportBackup = { pass ->
                     runCatching { repo.exportEncryptedBackup(pass.toCharArray(), backupFile) }
@@ -662,6 +734,8 @@ private fun OpenSmsRoot(
                 hasReadSms = hasReadSms,
                 isDefaultSmsApp = isDefaultSmsApp,
                 syncProgress = syncProgress,
+                swipeRightAction = appearance.swipeRightAction,
+                swipeLeftAction = appearance.swipeLeftAction,
                 onRequestSmsPermissions = onRequestSmsPermissions,
                 onOpenAppSettings = onOpenAppSettings,
                 onRequestDefaultSms = onRequestDefaultSms,
@@ -804,6 +878,11 @@ private fun OpenSmsRoot(
                 initialRecipient = composeRecipient,
                 initialBody = composeBody,
                 activeSims = activeSims,
+                hasReadContacts = hasReadContacts,
+                onQueryContacts = { query ->
+                    withContext(Dispatchers.IO) { repo.queryContacts(query) }
+                },
+                onRequestContactsPermission = onRequestContactsPermission,
                 onDismiss = { showComposeDialog = false },
                 onSend = { recipient, body, subId ->
                     showComposeDialog = false
@@ -827,12 +906,25 @@ private fun ComposeSmsDialog(
     initialRecipient: String,
     initialBody: String,
     activeSims: List<SimOption>,
+    hasReadContacts: Boolean,
+    onQueryContacts: suspend (String) -> List<ContactEntry>,
+    onRequestContactsPermission: () -> Unit,
     onDismiss: () -> Unit,
     onSend: (recipient: String, body: String, subscriptionId: Int?) -> Unit,
 ) {
     var recipient by remember(initialRecipient) { mutableStateOf(initialRecipient) }
+    var selectedContactName by remember(initialRecipient) { mutableStateOf<String?>(null) }
     var body by remember(initialBody) { mutableStateOf(initialBody) }
     var selectedSubId by remember(activeSims) { mutableStateOf(activeSims.firstOrNull()?.subscriptionId) }
+    var suggestions by remember { mutableStateOf<List<ContactEntry>>(emptyList()) }
+
+    LaunchedEffect(recipient, hasReadContacts, selectedContactName) {
+        if (!hasReadContacts || selectedContactName != null) {
+            suggestions = emptyList()
+        } else {
+            suggestions = onQueryContacts(recipient)
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -841,11 +933,59 @@ private fun ComposeSmsDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = recipient,
-                    onValueChange = { recipient = it },
-                    label = { Text("Phone number") },
+                    onValueChange = {
+                        recipient = it
+                        selectedContactName = null
+                    },
+                    label = { Text(if (hasReadContacts) "Name or phone number" else "Phone number") },
+                    supportingText = selectedContactName?.let { name -> { Text(name) } },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (!hasReadContacts) {
+                    TextButton(onClick = onRequestContactsPermission) {
+                        Text("Allow Contacts to pick recipients")
+                    }
+                } else if (suggestions.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        tonalElevation = 2.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 160.dp),
+                    ) {
+                        LazyColumn {
+                            items(suggestions, key = { "${it.name}|${it.phoneNumber}" }) { contact ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            recipient = contact.phoneNumber
+                                            selectedContactName = contact.name
+                                            suggestions = emptyList()
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        text = contact.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = contact.phoneNumber,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                HorizontalDivider()
+                            }
+                        }
+                    }
+                }
                 if (activeSims.size > 1) {
                     Row(
                         modifier = Modifier

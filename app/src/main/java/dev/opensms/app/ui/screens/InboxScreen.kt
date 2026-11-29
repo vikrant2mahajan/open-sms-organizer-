@@ -63,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.opensms.app.data.SwipeAction
 import dev.opensms.app.ui.TimeFormatters
 import dev.opensms.core.model.PhishingRiskLevel
 import dev.opensms.core.model.SmsCategory
@@ -93,6 +94,8 @@ fun InboxScreen(
     hasReadSms: Boolean = true,
     isDefaultSmsApp: Boolean = true,
     syncProgress: Pair<Int, Int>? = null,
+    swipeRightAction: SwipeAction = SwipeAction.ARCHIVE,
+    swipeLeftAction: SwipeAction = SwipeAction.DELETE,
     onRequestSmsPermissions: () -> Unit = {},
     onOpenAppSettings: () -> Unit = {},
     onRequestDefaultSms: () -> Unit = {},
@@ -295,35 +298,51 @@ fun InboxScreen(
                 val isSelected = threadId in selectedThreadIds
                 val dismissState = rememberSwipeToDismissBoxState(
                     confirmValueChange = { value ->
-                        when (value) {
-                            SwipeToDismissBoxValue.StartToEnd -> {
-                                onToggleArchiveThread(threadId)
-                                false
-                            }
-                            SwipeToDismissBoxValue.EndToStart -> {
-                                pendingDeleteThreadIds = setOf(threadId)
-                                false
-                            }
-                            SwipeToDismissBoxValue.Settled -> false
+                        val action = when (value) {
+                            SwipeToDismissBoxValue.StartToEnd -> swipeRightAction
+                            SwipeToDismissBoxValue.EndToStart -> swipeLeftAction
+                            SwipeToDismissBoxValue.Settled -> SwipeAction.NONE
                         }
+                        when (action) {
+                            SwipeAction.ARCHIVE -> onToggleArchiveThread(threadId)
+                            SwipeAction.DELETE -> pendingDeleteThreadIds = setOf(threadId)
+                            SwipeAction.MARK_READ -> onMarkThreadRead(threadId, summary.unreadCount > 0)
+                            SwipeAction.PIN -> onTogglePinThread(threadId)
+                            SwipeAction.NONE -> Unit
+                        }
+                        false
                     },
                 )
 
                 SwipeToDismissBox(
                     state = dismissState,
-                    enableDismissFromStartToEnd = selectedThreadIds.isEmpty(),
-                    enableDismissFromEndToStart = selectedThreadIds.isEmpty(),
+                    enableDismissFromStartToEnd = selectedThreadIds.isEmpty() && swipeRightAction != SwipeAction.NONE,
+                    enableDismissFromEndToStart = selectedThreadIds.isEmpty() && swipeLeftAction != SwipeAction.NONE,
                     backgroundContent = {
                         val isRightSwipe = dismissState.dismissDirection == SwipeToDismissBoxValue.StartToEnd
-                        val bgColor = if (isRightSwipe) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.errorContainer
+                        val activeAction = if (isRightSwipe) swipeRightAction else swipeLeftAction
+                        val bgColor = when (activeAction) {
+                            SwipeAction.DELETE -> MaterialTheme.colorScheme.errorContainer
+                            SwipeAction.PIN, SwipeAction.MARK_READ -> MaterialTheme.colorScheme.secondaryContainer
+                            else -> MaterialTheme.colorScheme.primaryContainer
                         }
-                        val iconTint = if (isRightSwipe) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onErrorContainer
+                        val iconTint = when (activeAction) {
+                            SwipeAction.DELETE -> MaterialTheme.colorScheme.onErrorContainer
+                            SwipeAction.PIN, SwipeAction.MARK_READ -> MaterialTheme.colorScheme.onSecondaryContainer
+                            else -> MaterialTheme.colorScheme.onPrimaryContainer
+                        }
+                        val icon = when (activeAction) {
+                            SwipeAction.DELETE -> Icons.Outlined.Delete
+                            SwipeAction.MARK_READ -> Icons.Outlined.MarkEmailRead
+                            SwipeAction.PIN -> Icons.Filled.PushPin
+                            else -> Icons.Outlined.Archive
+                        }
+                        val label = when (activeAction) {
+                            SwipeAction.ARCHIVE -> if (summary.latest.isArchived) "Unarchive" else "Archive"
+                            SwipeAction.DELETE -> "Delete"
+                            SwipeAction.MARK_READ -> if (summary.unreadCount > 0) "Mark Read" else "Mark Unread"
+                            SwipeAction.PIN -> if (summary.isPinned) "Unpin" else "Pin"
+                            SwipeAction.NONE -> ""
                         }
                         Box(
                             modifier = Modifier
@@ -333,25 +352,23 @@ fun InboxScreen(
                                 .padding(horizontal = 20.dp),
                             contentAlignment = if (isRightSwipe) Alignment.CenterStart else Alignment.CenterEnd,
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (isRightSwipe) Icons.Outlined.Archive else Icons.Outlined.Delete,
-                                    contentDescription = if (isRightSwipe) "Archive" else "Delete",
-                                    tint = iconTint,
-                                )
-                                Text(
-                                    text = if (isRightSwipe) {
-                                        if (summary.latest.isArchived) "Unarchive" else "Archive"
-                                    } else {
-                                        "Delete"
-                                    },
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = iconTint,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                            if (activeAction != SwipeAction.NONE) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = label,
+                                        tint = iconTint,
+                                    )
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = iconTint,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
                             }
                         }
                     },
