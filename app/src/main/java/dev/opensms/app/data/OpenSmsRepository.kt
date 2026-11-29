@@ -40,16 +40,26 @@ class OpenSmsRepository(
     private val backupEngine = EncryptedBackupEngine()
     private val prefs by lazy { context.getSharedPreferences("opensms_prefs", Context.MODE_PRIVATE) }
 
+    fun hasReadSmsPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    fun indexModeName(): String = store.indexMode.name
+
     fun syncFromTelephony(onProgress: ((indexed: Int, total: Int) -> Unit)? = null): List<SmsMessage> {
-        val hasReadSms = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.READ_SMS,
-        ) == PackageManager.PERMISSION_GRANTED
+        val hasReadSms = hasReadSmsPermission()
 
         if (!hasReadSms) {
             val demo = sampleMessages()
             store.upsertAll(demo)
+            prefs.edit().putBoolean(KEY_USING_DEMO_DATA, true).apply()
             return store.search(SearchFilter(limit = 500))
+        }
+
+        // Clear preview/demo records the first time real Telephony SMS access is granted.
+        if (prefs.getBoolean(KEY_USING_DEMO_DATA, false)) {
+            store.clearAll()
+            prefs.edit().putBoolean(KEY_USING_DEMO_DATA, false).apply()
         }
 
         val hasReadContacts = ContextCompat.checkSelfPermission(
@@ -75,32 +85,40 @@ class OpenSmsRepository(
             "${Telephony.Sms.DATE} DESC",
         )?.use { cursor ->
             val total = cursor.count
-            val idxId = cursor.getColumnIndexOrThrow(Telephony.Sms._ID)
-            val idxThread = cursor.getColumnIndexOrThrow(Telephony.Sms.THREAD_ID)
-            val idxAddr = cursor.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
-            val idxBody = cursor.getColumnIndexOrThrow(Telephony.Sms.BODY)
-            val idxDate = cursor.getColumnIndexOrThrow(Telephony.Sms.DATE)
-            val idxRead = cursor.getColumnIndexOrThrow(Telephony.Sms.READ)
-            val idxType = cursor.getColumnIndexOrThrow(Telephony.Sms.TYPE)
+            onProgress?.invoke(0, total)
+            val idxId = cursor.getColumnIndex(Telephony.Sms._ID)
+            val idxThread = cursor.getColumnIndex(Telephony.Sms.THREAD_ID)
+            val idxAddr = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
+            val idxBody = cursor.getColumnIndex(Telephony.Sms.BODY)
+            val idxDate = cursor.getColumnIndex(Telephony.Sms.DATE)
+            val idxRead = cursor.getColumnIndex(Telephony.Sms.READ)
+            val idxType = cursor.getColumnIndex(Telephony.Sms.TYPE)
 
             val batch = ArrayList<SmsMessage>(SYNC_BATCH_SIZE)
             var indexed = 0
             while (cursor.moveToNext()) {
-                val addr = cursor.getString(idxAddr).orEmpty()
+                val id = if (idxId >= 0) cursor.getLong(idxId) else (indexed + 1L)
+                val threadId = if (idxThread >= 0) cursor.getLong(idxThread) else 0L
+                val addr = if (idxAddr >= 0) cursor.getString(idxAddr).orEmpty() else ""
+                val body = if (idxBody >= 0) cursor.getString(idxBody).orEmpty() else ""
+                val date = if (idxDate >= 0) cursor.getLong(idxDate) else System.currentTimeMillis()
+                val isRead = if (idxRead >= 0) cursor.getInt(idxRead) == 1 else true
+                val isIncoming = if (idxType >= 0) cursor.getInt(idxType) == Telephony.Sms.MESSAGE_TYPE_INBOX else true
+
                 val contactName = if (hasReadContacts && addr.isNotBlank()) {
                     contactCache.getOrPut(addr) { lookupContactName(addr) }
                 } else {
                     null
                 }
                 batch += enricher.enrich(
-                    id = cursor.getLong(idxId),
-                    threadId = cursor.getLong(idxThread),
+                    id = id,
+                    threadId = threadId,
                     rawAddress = addr,
                     contactName = contactName,
-                    body = cursor.getString(idxBody).orEmpty(),
-                    timestampMillis = cursor.getLong(idxDate),
-                    isIncoming = cursor.getInt(idxType) == Telephony.Sms.MESSAGE_TYPE_INBOX,
-                    isRead = cursor.getInt(idxRead) == 1,
+                    body = body,
+                    timestampMillis = date,
+                    isIncoming = isIncoming,
+                    isRead = isRead,
                 )
                 if (batch.size >= SYNC_BATCH_SIZE) {
                     store.upsertAll(batch)
@@ -115,7 +133,7 @@ class OpenSmsRepository(
                 onProgress?.invoke(indexed, total)
             }
         }
-        return store.search(SearchFilter(limit = 500))
+        return store.search(SearchFilter(limit = 2000))
     }
 
     private fun lookupContactName(address: String): String? = runCatching {
@@ -300,6 +318,7 @@ class OpenSmsRepository(
 
     companion object {
         private const val SYNC_BATCH_SIZE = 500
+        private const val KEY_USING_DEMO_DATA = "using_demo_data"
         private const val KEY_DISMISSED_DIGEST = "dismissed_digest_ids"
         private const val KEY_FINANCE_LOCK = "finance_biometric_lock"
         private const val KEY_HYGIENE_OTP_HOURS = "hygiene_otp_hours"

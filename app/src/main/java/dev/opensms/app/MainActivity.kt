@@ -1,11 +1,14 @@
 package dev.opensms.app
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -58,11 +61,33 @@ import java.io.File
 
 class MainActivity : FragmentActivity() {
     private var roleRefreshTick by mutableIntStateOf(0)
+    private var lastKnownReadSms = false
+    private var lastKnownDefaultRole = false
 
     private val defaultSmsLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) {
         roleRefreshTick++
+    }
+
+    private val smsPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        roleRefreshTick++
+    }
+
+    private fun requiredRuntimePermissions(): Array<String> = buildList {
+        add(Manifest.permission.READ_SMS)
+        add(Manifest.permission.READ_CONTACTS)
+        add(Manifest.permission.SEND_SMS)
+        add(Manifest.permission.RECEIVE_SMS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }.toTypedArray()
+
+    private fun requestSmsPermissions() {
+        smsPermissionsLauncher.launch(requiredRuntimePermissions())
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -71,6 +96,12 @@ class MainActivity : FragmentActivity() {
         val repo = OpenSmsRepository(applicationContext)
         runCatching { HygieneWorker.schedule(applicationContext) }
 
+        lastKnownReadSms = repo.hasReadSmsPermission()
+        lastKnownDefaultRole = RoleSmsHelper.isDefaultSmsApp(this)
+        if (!lastKnownReadSms) {
+            requestSmsPermissions()
+        }
+
         setContent {
             OpenSmsTheme {
                 OpenSmsRoot(
@@ -78,13 +109,28 @@ class MainActivity : FragmentActivity() {
                     repo = repo,
                     roleRefreshTick = roleRefreshTick,
                     onCopyOtp = { code -> copySensitiveOtp(code) },
+                    onRequestSmsPermissions = { requestSmsPermissions() },
                     onRequestDefaultSms = {
                         RoleSmsHelper.createRequestDefaultSmsIntent(this)?.let {
                             defaultSmsLauncher.launch(it)
-                        }
+                        } ?: requestSmsPermissions()
                     },
                 )
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val nowReadSms = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_SMS,
+        ) == PackageManager.PERMISSION_GRANTED
+        val nowDefaultRole = RoleSmsHelper.isDefaultSmsApp(this)
+        if (nowReadSms != lastKnownReadSms || nowDefaultRole != lastKnownDefaultRole) {
+            lastKnownReadSms = nowReadSms
+            lastKnownDefaultRole = nowDefaultRole
+            roleRefreshTick++
         }
     }
 
@@ -108,6 +154,7 @@ private fun OpenSmsRoot(
     repo: OpenSmsRepository,
     roleRefreshTick: Int,
     onCopyOtp: (String) -> Unit,
+    onRequestSmsPermissions: () -> Unit,
     onRequestDefaultSms: () -> Unit,
 ) {
     var messages by remember { mutableStateOf<List<SmsMessage>>(emptyList()) }
@@ -118,6 +165,7 @@ private fun OpenSmsRoot(
     var activeThread by remember { mutableStateOf<SmsMessage?>(null) }
     var financeLockEnabled by remember { mutableStateOf(repo.isFinanceBiometricEnabled()) }
     var hygienePolicy by remember { mutableStateOf(repo.getHygienePolicy()) }
+    val hasReadSms = remember(roleRefreshTick) { repo.hasReadSmsPermission() }
     val isDefaultSmsApp = remember(roleRefreshTick) { RoleSmsHelper.isDefaultSmsApp(activity) }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -286,8 +334,13 @@ private fun OpenSmsRoot(
                         }
                 },
                 onRebuildIndex = {
-                    messages = repo.rebuildIndex()
-                    scope.launch { snackbarHostState.showSnackbar("Rebuilt search index (${messages.size} SMS)") }
+                    scope.launch {
+                        val rebuilt = withContext(Dispatchers.IO) {
+                            repo.rebuildIndex()
+                        }
+                        messages = rebuilt
+                        snackbarHostState.showSnackbar("Rebuilt ${repo.indexModeName()} index (${rebuilt.size} SMS)")
+                    }
                 },
                 modifier = mod,
             )
@@ -298,8 +351,10 @@ private fun OpenSmsRoot(
             )
             selectedTab == 0 -> InboxScreen(
                 messages = messages,
+                hasReadSms = hasReadSms,
                 isDefaultSmsApp = isDefaultSmsApp,
                 syncProgress = syncProgress,
+                onRequestSmsPermissions = onRequestSmsPermissions,
                 onRequestDefaultSms = onRequestDefaultSms,
                 onCopyOtp = { code ->
                     onCopyOtp(code)

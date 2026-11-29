@@ -51,8 +51,10 @@ import dev.opensms.core.model.SmsMessage
 @Composable
 fun InboxScreen(
     messages: List<SmsMessage>,
+    hasReadSms: Boolean = true,
     isDefaultSmsApp: Boolean = true,
     syncProgress: Pair<Int, Int>? = null,
+    onRequestSmsPermissions: () -> Unit = {},
     onRequestDefaultSms: () -> Unit = {},
     onCopyOtp: (String) -> Unit,
     onSelectMessage: (SmsMessage) -> Unit,
@@ -68,7 +70,7 @@ fun InboxScreen(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        if (!isDefaultSmsApp) {
+        if (!hasReadSms) {
             Card(
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
@@ -82,9 +84,34 @@ fun InboxScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                        Text("Preview Mode", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text("Preview Mode (7 sample SMS)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "Set Open SMS as default to import & index your real SMS locally.",
+                            "Grant SMS permission to import & index all your real SMS locally.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Button(onClick = onRequestSmsPermissions) {
+                        Text("Grant SMS")
+                    }
+                }
+            }
+        } else if (!isDefaultSmsApp) {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text("Read-Only Mode", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Set Open SMS as default to send, receive & auto-clean SMS.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
