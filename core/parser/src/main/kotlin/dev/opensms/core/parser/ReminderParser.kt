@@ -12,10 +12,10 @@ object ReminderParser {
     private val policyPattern = Regex("""\b(?:policy|consumer|account|bill)\s*(?:no\.?|number|#)?\s*[:#-]?\s*([0-9]{6,14})\b""", RegexOption.IGNORE_CASE)
     private val amountPattern = Regex("""(rs\.?|inr|₹|\$|€|£)\s*([0-9,]+(?:\.[0-9]{1,2})?)""", RegexOption.IGNORE_CASE)
 
-    private val billKeywords = Regex("""\b(bill\s*(?:due|amount)|due\s*(?:date|on|by)|premium\s*due|e-?mandate|will\s+be\s+deducted|statement\s+due)\b""", RegexOption.IGNORE_CASE)
+    private val billKeywords = Regex("""\b(bill\s*(?:due|amount)|total\s+(?:amount\s+)?due|min(?:imum)?\s+due|due\s*(?:date|on|by)|premium\s*due|emi\s+(?:of|due)|e-?mandate|will\s+be\s+deducted|statement\s+(?:due|generated)|plan\s+expires?|recharge\s+due|validity\s+expir)\b""", RegexOption.IGNORE_CASE)
     private val insuranceKeywords = Regex("""\b(lic|policy|premium|insurance)\b""", RegexOption.IGNORE_CASE)
-    private val travelKeywords = Regex("""\b(pnr|flight|train|boarding|departure|check-?in|indigo|air\s*india|irctc)\b""", RegexOption.IGNORE_CASE)
-    private val deliveryKeywords = Regex("""\b(out\s+for\s+delivery|arriving\s+today|will\s+be\s+delivered|package\s+from)\b""", RegexOption.IGNORE_CASE)
+    private val travelKeywords = Regex("""\b(pnr|flight|train\s*(?:no\.?|#)?|boarding|departure|check-?in|indigo|air\s*india|akasa|spicejet|irctc|redbus|makemytrip)\b""", RegexOption.IGNORE_CASE)
+    private val deliveryKeywords = Regex("""\b(out\s+for\s+delivery|arriving\s+today|will\s+be\s+delivered|scheduled\s+for\s+delivery|package\s+from|order\s+.*deliver(?:y|ed)\s+today)\b""", RegexOption.IGNORE_CASE)
 
     fun extract(messageId: Long, rawSender: String, body: String): ReminderItem? {
         val sender = SenderNormalizer.normalize(rawSender)

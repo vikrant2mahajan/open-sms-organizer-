@@ -7,39 +7,56 @@ import android.content.Context
 import android.content.Intent
 import android.os.IBinder
 import android.provider.Telephony
-import dev.opensms.core.classifier.SmsEnricher
+import dev.opensms.app.data.OpenSmsRepository
 
 class SmsReceiver : BroadcastReceiver() {
-    private val enricher = SmsEnricher()
-
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Telephony.Sms.Intents.SMS_DELIVER_ACTION) return
+        val action = intent.action ?: return
+        val isDefault = RoleSmsHelper.isDefaultSmsApp(context)
+
+        // When default SMS app, handle SMS_DELIVER (insert + index + notify).
+        // When not default SMS app, handle SMS_RECEIVED (index + notify only) to avoid duplicates.
+        val shouldProcess = when (action) {
+            Telephony.Sms.Intents.SMS_DELIVER_ACTION -> true
+            Telephony.Sms.Intents.SMS_RECEIVED_ACTION -> !isDefault
+            else -> false
+        }
+        if (!shouldProcess) return
+
         val pdus = Telephony.Sms.Intents.getMessagesFromIntent(intent) ?: return
         if (pdus.isEmpty()) return
 
         val sender = pdus.first().displayOriginatingAddress.orEmpty()
         val body = pdus.joinToString(separator = "") { it.displayMessageBody.orEmpty() }
         val timestamp = pdus.first().timestampMillis
+        val simSlot = intent.getIntExtra("slot", intent.getIntExtra("android.telephony.extra.SLOT_INDEX", 0))
 
-        val values = ContentValues().apply {
-            put(Telephony.Sms.ADDRESS, sender)
-            put(Telephony.Sms.BODY, body)
-            put(Telephony.Sms.DATE, timestamp)
-            put(Telephony.Sms.READ, 0)
-            put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_INBOX)
+        var id = timestamp
+        var threadId = runCatching { Telephony.Threads.getOrCreateThreadId(context, sender) }
+            .getOrElse { sender.hashCode().toLong() }
+
+        if (action == Telephony.Sms.Intents.SMS_DELIVER_ACTION) {
+            val values = ContentValues().apply {
+                put(Telephony.Sms.ADDRESS, sender)
+                put(Telephony.Sms.BODY, body)
+                put(Telephony.Sms.DATE, timestamp)
+                put(Telephony.Sms.READ, 0)
+                put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_INBOX)
+            }
+            val insertedUri = runCatching {
+                context.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, values)
+            }.getOrNull()
+            id = insertedUri?.lastPathSegment?.toLongOrNull() ?: timestamp
         }
-        val insertedUri = runCatching {
-            context.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, values)
-        }.getOrNull()
-        val id = insertedUri?.lastPathSegment?.toLongOrNull() ?: timestamp
 
-        val enriched = enricher.enrich(
+        val repo = OpenSmsRepository(context.applicationContext)
+        val enriched = repo.ingestIncomingSms(
             id = id,
-            threadId = sender.hashCode().toLong(),
-            rawAddress = sender,
-            contactName = null,
+            threadId = threadId,
+            address = sender,
             body = body,
             timestampMillis = timestamp,
+            simSlot = simSlot,
         )
         OtpNotificationManager.notifyIncoming(context, enriched)
     }

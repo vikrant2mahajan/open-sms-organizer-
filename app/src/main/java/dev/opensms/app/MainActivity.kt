@@ -6,33 +6,52 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PersistableBundle
 import android.provider.Settings
+import android.provider.Telephony
 import androidx.core.content.ContextCompat
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.EventNote
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -43,10 +62,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import dev.opensms.app.data.HygieneWorker
 import dev.opensms.app.data.OpenSmsRepository
+import dev.opensms.app.data.SimOption
 import dev.opensms.app.telephony.BiometricLockHelper
+import dev.opensms.app.telephony.OtpNotificationManager
 import dev.opensms.app.telephony.RoleSmsHelper
 import dev.opensms.app.ui.screens.ConversationScreen
 import dev.opensms.app.ui.screens.ExpenseDashboardScreen
@@ -69,6 +91,19 @@ class MainActivity : FragmentActivity() {
     private var lastKnownReadSms = false
     private var lastKnownDefaultRole = false
     private var onNavigateBackHandler: (() -> Boolean)? = null
+    private var pendingComposeRecipient by mutableStateOf<String?>(null)
+    private var pendingComposeBody by mutableStateOf("")
+    private var pendingOpenThreadId by mutableStateOf<Long?>(null)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val refreshRunnable = Runnable { roleRefreshTick++ }
+    private var smsObserverRegistered = false
+
+    private val smsContentObserver = object : ContentObserver(mainHandler) {
+        override fun onChange(selfChange: Boolean) {
+            mainHandler.removeCallbacks(refreshRunnable)
+            mainHandler.postDelayed(refreshRunnable, 750L)
+        }
+    }
 
     private val backPressedCallback = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
@@ -112,6 +147,7 @@ class MainActivity : FragmentActivity() {
     private fun requiredRuntimePermissions(): Array<String> = buildList {
         add(Manifest.permission.READ_SMS)
         add(Manifest.permission.READ_CONTACTS)
+        add(Manifest.permission.READ_PHONE_STATE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -167,6 +203,7 @@ class MainActivity : FragmentActivity() {
 
         lastKnownReadSms = repo.hasReadSmsPermission()
         lastKnownDefaultRole = RoleSmsHelper.isDefaultSmsApp(this)
+        handleIncomingIntent(intent)
 
         setContent {
             OpenSmsTheme {
@@ -174,6 +211,14 @@ class MainActivity : FragmentActivity() {
                     activity = this,
                     repo = repo,
                     roleRefreshTick = roleRefreshTick,
+                    initialComposeRecipient = pendingComposeRecipient,
+                    initialComposeBody = pendingComposeBody,
+                    initialOpenThreadId = pendingOpenThreadId,
+                    onConsumeInitialIntent = {
+                        pendingComposeRecipient = null
+                        pendingComposeBody = ""
+                        pendingOpenThreadId = null
+                    },
                     onRegisterBackHandler = { handler -> onNavigateBackHandler = handler },
                     onCopyOtp = { code -> copySensitiveOtp(code) },
                     onRequestSmsPermissions = { requestSmsPermissions() },
@@ -190,6 +235,50 @@ class MainActivity : FragmentActivity() {
                     },
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val threadId = intent.getLongExtra(OtpNotificationManager.EXTRA_THREAD_ID, -1L)
+        if (threadId > 0L) {
+            pendingOpenThreadId = threadId
+        }
+        val data = intent.data
+        if (data != null && data.scheme in setOf("sms", "smsto", "mms", "mmsto")) {
+            val recipient = data.schemeSpecificPart.orEmpty().substringBefore('?').trim()
+            if (recipient.isNotEmpty()) {
+                pendingComposeRecipient = recipient
+                pendingComposeBody = intent.getStringExtra("sms_body")
+                    ?: intent.getStringExtra(Intent.EXTRA_TEXT)
+                    ?: ""
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!smsObserverRegistered &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching {
+                contentResolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, smsContentObserver)
+                smsObserverRegistered = true
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        mainHandler.removeCallbacks(refreshRunnable)
+        if (smsObserverRegistered) {
+            runCatching { contentResolver.unregisterContentObserver(smsContentObserver) }
+            smsObserverRegistered = false
         }
     }
 
@@ -226,6 +315,10 @@ private fun OpenSmsRoot(
     activity: FragmentActivity,
     repo: OpenSmsRepository,
     roleRefreshTick: Int,
+    initialComposeRecipient: String?,
+    initialComposeBody: String,
+    initialOpenThreadId: Long?,
+    onConsumeInitialIntent: () -> Unit,
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit,
     onCopyOtp: (String) -> Unit,
     onRequestSmsPermissions: () -> Unit,
@@ -233,19 +326,47 @@ private fun OpenSmsRoot(
     onRequestDefaultSms: () -> Unit,
 ) {
     var messages by remember { mutableStateOf<List<SmsMessage>>(emptyList()) }
+    var pinnedThreadIds by remember { mutableStateOf(repo.getPinnedThreadIds()) }
     var syncProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var selectedTab by remember { mutableIntStateOf(0) }
     var showSearch by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showComposeDialog by remember { mutableStateOf(false) }
+    var composeRecipient by remember { mutableStateOf("") }
+    var composeBody by remember { mutableStateOf("") }
     var activeThread by remember { mutableStateOf<SmsMessage?>(null) }
     var financeLockEnabled by remember { mutableStateOf(repo.isFinanceBiometricEnabled()) }
     var hygienePolicy by remember { mutableStateOf(repo.getHygienePolicy()) }
     val hasReadSms = remember(roleRefreshTick) { repo.hasReadSmsPermission() }
     val isDefaultSmsApp = remember(roleRefreshTick) { RoleSmsHelper.isDefaultSmsApp(activity) }
+    val activeSims = remember(roleRefreshTick) { repo.getActiveSims() }
 
-    LaunchedEffect(activeThread, showSearch, showSettings, selectedTab) {
+    LaunchedEffect(initialComposeRecipient, initialComposeBody) {
+        if (!initialComposeRecipient.isNullOrBlank()) {
+            composeRecipient = initialComposeRecipient
+            composeBody = initialComposeBody
+            showComposeDialog = true
+            onConsumeInitialIntent()
+        }
+    }
+
+    LaunchedEffect(initialOpenThreadId, messages) {
+        if (initialOpenThreadId != null && messages.isNotEmpty()) {
+            val match = messages.firstOrNull { it.threadId == initialOpenThreadId }
+            if (match != null) {
+                activeThread = match
+                onConsumeInitialIntent()
+            }
+        }
+    }
+
+    LaunchedEffect(activeThread, showSearch, showSettings, showComposeDialog, selectedTab) {
         onRegisterBackHandler {
             when {
+                showComposeDialog -> {
+                    showComposeDialog = false
+                    true
+                }
                 activeThread != null -> {
                     activeThread = null
                     true
@@ -281,7 +402,20 @@ private fun OpenSmsRoot(
             }.getOrElse { emptyList() }
         }
         messages = loaded
+        pinnedThreadIds = repo.getPinnedThreadIds()
         syncProgress = null
+    }
+
+    LaunchedEffect(activeThread?.threadId) {
+        val thread = activeThread ?: return@LaunchedEffect
+        val hasUnread = messages.any { it.threadId == thread.threadId && !it.isRead }
+        if (hasUnread) {
+            val refreshed = withContext(Dispatchers.IO) {
+                repo.markThreadRead(thread.threadId, isRead = true)
+                repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+            }
+            messages = refreshed
+        }
     }
 
     val dashboard = remember(messages) {
@@ -389,6 +523,19 @@ private fun OpenSmsRoot(
                 }
             }
         },
+        floatingActionButton = {
+            if (activeThread == null && !showSearch && !showSettings && selectedTab == 0) {
+                FloatingActionButton(
+                    onClick = {
+                        composeRecipient = ""
+                        composeBody = ""
+                        showComposeDialog = true
+                    },
+                ) {
+                    Icon(Icons.Outlined.Edit, contentDescription = "New message")
+                }
+            }
+        },
         snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         val mod = Modifier.padding(padding)
@@ -396,17 +543,35 @@ private fun OpenSmsRoot(
             activeThread != null -> {
                 val threadRoot = activeThread!!
                 val threadMessages = remember(messages, threadRoot.threadId) {
-                    repo.getThreadMessages(threadRoot.threadId).ifEmpty { listOf(threadRoot) }
+                    messages
+                        .filter { it.threadId == threadRoot.threadId }
+                        .sortedBy { it.timestampMillis }
+                        .ifEmpty { listOf(threadRoot) }
                 }
                 ConversationScreen(
                     messages = threadMessages,
+                    activeSims = activeSims,
                     onCopyOtp = { code ->
                         onCopyOtp(code)
                         scope.launch { snackbarHostState.showSnackbar("Copied OTP $code") }
                     },
-                    onSendReply = { text ->
-                        repo.sendReply(threadRoot.address, threadRoot.threadId, text)
-                        messages = repo.syncFromTelephony()
+                    onToggleStarMessage = { msgId ->
+                        scope.launch {
+                            val refreshed = withContext(Dispatchers.IO) {
+                                repo.toggleStarMessage(msgId)
+                                repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                            }
+                            messages = refreshed
+                        }
+                    },
+                    onSendReply = { text, subId ->
+                        scope.launch {
+                            val refreshed = withContext(Dispatchers.IO) {
+                                repo.sendReply(threadRoot.address, threadRoot.threadId, text, subscriptionId = subId)
+                                repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                            }
+                            messages = refreshed
+                        }
                     },
                     modifier = mod,
                 )
@@ -469,6 +634,7 @@ private fun OpenSmsRoot(
             )
             selectedTab == 0 -> InboxScreen(
                 messages = messages,
+                pinnedThreadIds = pinnedThreadIds,
                 hasReadSms = hasReadSms,
                 isDefaultSmsApp = isDefaultSmsApp,
                 syncProgress = syncProgress,
@@ -480,6 +646,64 @@ private fun OpenSmsRoot(
                     scope.launch { snackbarHostState.showSnackbar("Copied OTP $code") }
                 },
                 onSelectMessage = { activeThread = it },
+                onTogglePinThread = { threadId ->
+                    val pinned = repo.togglePinThread(threadId)
+                    pinnedThreadIds = repo.getPinnedThreadIds()
+                    scope.launch {
+                        snackbarHostState.showSnackbar(if (pinned) "Thread pinned" else "Thread unpinned")
+                    }
+                },
+                onToggleStarMessage = { msgId ->
+                    scope.launch {
+                        val (starred, refreshed) = withContext(Dispatchers.IO) {
+                            val s = repo.toggleStarMessage(msgId)
+                            s to repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                        }
+                        messages = refreshed
+                        snackbarHostState.showSnackbar(if (starred) "Starred" else "Removed star")
+                    }
+                },
+                onToggleArchiveThread = { threadId ->
+                    scope.launch {
+                        val (archived, refreshed) = withContext(Dispatchers.IO) {
+                            val a = repo.toggleArchiveThread(threadId)
+                            a to repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                        }
+                        messages = refreshed
+                        snackbarHostState.showSnackbar(if (archived) "Thread archived" else "Thread unarchived")
+                    }
+                },
+                onMarkThreadRead = { threadId, markRead ->
+                    scope.launch {
+                        val refreshed = withContext(Dispatchers.IO) {
+                            repo.markThreadRead(threadId, isRead = markRead)
+                            repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                        }
+                        messages = refreshed
+                    }
+                },
+                onMoveSenderCategory = { msg, category ->
+                    scope.launch {
+                        val refreshed = withContext(Dispatchers.IO) {
+                            repo.setSenderCategoryOverride(msg.address, category)
+                            repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                        }
+                        messages = refreshed
+                        val senderLabel = msg.contactName ?: msg.normalizedEntity
+                        val label = if (category == SmsCategory.SPAM) "Blocked $senderLabel" else "Moved $senderLabel to ${category.name.lowercase().replaceFirstChar { it.uppercase() }}"
+                        snackbarHostState.showSnackbar(label)
+                    }
+                },
+                onDeleteThread = { threadId ->
+                    scope.launch {
+                        val refreshed = withContext(Dispatchers.IO) {
+                            repo.deleteThread(threadId)
+                            repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                        }
+                        messages = refreshed
+                        snackbarHostState.showSnackbar("Thread deleted")
+                    }
+                },
                 modifier = mod,
             )
             selectedTab == 1 -> ExpenseDashboardScreen(
@@ -500,5 +724,92 @@ private fun OpenSmsRoot(
             )
             else -> RemindersScreen(reminders = reminders, modifier = mod)
         }
+
+        if (showComposeDialog) {
+            ComposeSmsDialog(
+                initialRecipient = composeRecipient,
+                initialBody = composeBody,
+                activeSims = activeSims,
+                onDismiss = { showComposeDialog = false },
+                onSend = { recipient, body, subId ->
+                    showComposeDialog = false
+                    scope.launch {
+                        val (sent, refreshed) = withContext(Dispatchers.IO) {
+                            val out = repo.sendReply(recipient.trim(), 0L, body, subscriptionId = subId)
+                            out to repo.search(dev.opensms.core.model.SearchFilter(limit = 2000))
+                        }
+                        messages = refreshed
+                        activeThread = sent
+                        snackbarHostState.showSnackbar("Sent to ${recipient.trim()}")
+                    }
+                },
+            )
+        }
     }
+}
+
+@Composable
+private fun ComposeSmsDialog(
+    initialRecipient: String,
+    initialBody: String,
+    activeSims: List<SimOption>,
+    onDismiss: () -> Unit,
+    onSend: (recipient: String, body: String, subscriptionId: Int?) -> Unit,
+) {
+    var recipient by remember(initialRecipient) { mutableStateOf(initialRecipient) }
+    var body by remember(initialBody) { mutableStateOf(initialBody) }
+    var selectedSubId by remember(activeSims) { mutableStateOf(activeSims.firstOrNull()?.subscriptionId) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("New Message") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = recipient,
+                    onValueChange = { recipient = it },
+                    label = { Text("Phone number") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (activeSims.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        activeSims.forEach { sim ->
+                            FilterChip(
+                                selected = selectedSubId == sim.subscriptionId,
+                                onClick = { selectedSubId = sim.subscriptionId },
+                                label = { Text(sim.displayName) },
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    label = { Text("Message") },
+                    minLines = 3,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSend(recipient, body, selectedSubId) },
+                enabled = recipient.isNotBlank() && body.isNotBlank(),
+            ) {
+                Text("Send")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
 }

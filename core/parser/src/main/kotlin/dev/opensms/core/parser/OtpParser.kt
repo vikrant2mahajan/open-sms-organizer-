@@ -8,13 +8,13 @@ object OtpParser {
         RegexOption.IGNORE_CASE,
     )
 
-    // Matches explicit code patterns like "OTP is 482910", "Use 6363 to access", "code: 123456", "482910 is your OTP"
+    // Matches explicit code patterns like "OTP is 482910", "OTP for txn of Rs. 499 at Zomato is 849201", "Use 6363 to access", "G-123456 is your Google verification code"
     private val codeAfterKeyword = Regex(
-        """(?:otp|one[\s-]*time[\s-]*(?:password|passcode|pin|code)|verification\s*code|security\s*code|login\s*code|passcode|code|use)\s*(?:is|:|-|for\s+[^0-9]{1,25}is)?\s*[:\-]?\s*([0-9]{4,8})\b""",
+        """(?:otp|one[\s-]*time[\s-]*(?:password|passcode|pin|code)|verification\s*code|security\s*code|login\s*code|passcode|code|use)\s*(?:(?:for\s+.{1,60}?)?\s*is\b|:|-)?\s*[:\-]?\s*(?:[A-Z]-)?([0-9]{4,8})\b""",
         RegexOption.IGNORE_CASE,
     )
     private val codeBeforeKeyword = Regex(
-        """\b([0-9]{4,8})\s+(?:is\s+(?:your|the)\s+)?(?:otp|one[\s-]*time|verification\s*code|security\s*code|login\s*code|passcode)\b""",
+        """\b(?:[A-Z]-)?([0-9]{4,8})\s+(?:is\s+(?:your|the)\s+)?(?:[A-Za-z]+\s+)?(?:otp|one[\s-]*time|verification\s*code|security\s*code|login\s*code|passcode)\b""",
         RegexOption.IGNORE_CASE,
     )
 

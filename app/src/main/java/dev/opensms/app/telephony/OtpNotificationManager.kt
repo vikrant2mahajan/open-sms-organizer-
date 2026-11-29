@@ -1,5 +1,6 @@
 package dev.opensms.app.telephony
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,9 +11,13 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PersistableBundle
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import dev.opensms.app.MainActivity
+import dev.opensms.app.data.OpenSmsRepository
 import dev.opensms.core.model.SmsCategory
 import dev.opensms.core.model.SmsMessage
 
@@ -22,8 +27,10 @@ object OtpNotificationManager {
     const val CHANNEL_TRANSACTIONS = "opensms_transactions"
 
     const val ACTION_COPY_OTP = "dev.opensms.app.ACTION_COPY_OTP"
+    const val ACTION_MARK_READ = "dev.opensms.app.ACTION_MARK_READ"
     const val EXTRA_OTP_CODE = "otp_code"
     const val EXTRA_MESSAGE_ID = "message_id"
+    const val EXTRA_THREAD_ID = "thread_id"
 
     fun ensureChannels(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
@@ -39,6 +46,11 @@ object OtpNotificationManager {
 
     fun notifyIncoming(context: Context, message: SmsMessage) {
         if (message.category == SmsCategory.PROMOTION || message.category == SmsCategory.SPAM) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         ensureChannels(context)
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         val isOtp = message.otp != null
@@ -49,6 +61,17 @@ object OtpNotificationManager {
         }
 
         val sender = message.contactName ?: message.normalizedEntity
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_THREAD_ID, message.threadId)
+        }
+        val contentPending = PendingIntent.getActivity(
+            context,
+            message.id.toInt(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
         val publicVersion = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.sym_action_chat)
             .setContentTitle(if (isOtp) "Verification code received" else "New message")
@@ -61,6 +84,8 @@ object OtpNotificationManager {
             .setContentText(
                 if (isOtp) "${message.otp!!.contextLabel} OTP: ${message.otp!!.code}" else message.body,
             )
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message.body))
+            .setContentIntent(contentPending)
             .setAutoCancel(true)
             .setVisibility(if (isOtp) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC)
             .setPublicVersion(publicVersion)
@@ -70,6 +95,7 @@ object OtpNotificationManager {
                 action = ACTION_COPY_OTP
                 putExtra(EXTRA_OTP_CODE, otp.code)
                 putExtra(EXTRA_MESSAGE_ID, message.id)
+                putExtra(EXTRA_THREAD_ID, message.threadId)
             }
             val copyPending = PendingIntent.getBroadcast(
                 context,
@@ -80,26 +106,57 @@ object OtpNotificationManager {
             builder.addAction(0, "Copy ${otp.code}", copyPending)
         }
 
-        nm.notify(message.id.toInt(), builder.build())
+        val markReadIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_MARK_READ
+            putExtra(EXTRA_MESSAGE_ID, message.id)
+            putExtra(EXTRA_THREAD_ID, message.threadId)
+        }
+        val markReadPending = PendingIntent.getBroadcast(
+            context,
+            (message.id.toInt() xor 0x5A5A),
+            markReadIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        builder.addAction(0, "Mark Read", markReadPending)
+
+        runCatching { nm.notify(message.id.toInt(), builder.build()) }
     }
 }
 
 class NotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == OtpNotificationManager.ACTION_COPY_OTP) {
-            val code = intent.getStringExtra(OtpNotificationManager.EXTRA_OTP_CODE) ?: return
-            val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
-            val clip = ClipData.newPlainText("OTP", code).apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    description.extras = PersistableBundle().apply {
-                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        val msgId = intent.getLongExtra(OtpNotificationManager.EXTRA_MESSAGE_ID, -1L)
+        val threadId = intent.getLongExtra(OtpNotificationManager.EXTRA_THREAD_ID, -1L)
+
+        when (intent.action) {
+            OtpNotificationManager.ACTION_COPY_OTP -> {
+                val code = intent.getStringExtra(OtpNotificationManager.EXTRA_OTP_CODE) ?: return
+                val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
+                val clip = ClipData.newPlainText("OTP", code).apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        description.extras = PersistableBundle().apply {
+                            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                        }
                     }
                 }
+                clipboard.setPrimaryClip(clip)
+                if (msgId != -1L) {
+                    runCatching { OpenSmsRepository(context.applicationContext).markMessageRead(msgId) }
+                    context.getSystemService(NotificationManager::class.java)?.cancel(msgId.toInt())
+                }
             }
-            clipboard.setPrimaryClip(clip)
-            val msgId = intent.getLongExtra(OtpNotificationManager.EXTRA_MESSAGE_ID, -1L)
-            if (msgId != -1L) {
-                context.getSystemService(NotificationManager::class.java)?.cancel(msgId.toInt())
+            OtpNotificationManager.ACTION_MARK_READ -> {
+                val repo = OpenSmsRepository(context.applicationContext)
+                runCatching {
+                    if (threadId != -1L) {
+                        repo.markThreadRead(threadId, isRead = true)
+                    } else if (msgId != -1L) {
+                        repo.markMessageRead(msgId)
+                    }
+                }
+                if (msgId != -1L) {
+                    context.getSystemService(NotificationManager::class.java)?.cancel(msgId.toInt())
+                }
             }
         }
     }

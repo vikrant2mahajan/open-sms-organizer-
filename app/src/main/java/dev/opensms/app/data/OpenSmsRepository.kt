@@ -9,6 +9,7 @@ import android.os.Build
 import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
+import android.telephony.SubscriptionManager
 import androidx.core.content.ContextCompat
 import dev.opensms.core.backup.BackupArchive
 import dev.opensms.core.backup.BackupDeduplicator
@@ -16,15 +17,23 @@ import dev.opensms.core.backup.BackupSmsRecord
 import dev.opensms.core.backup.EncryptedBackupEngine
 import dev.opensms.core.backup.RestoreSummary
 import dev.opensms.core.classifier.HygienePolicy
+import dev.opensms.core.classifier.SmsClassifier
 import dev.opensms.core.classifier.SmsEnricher
 import dev.opensms.core.classifier.SmsHygieneEngine
 import dev.opensms.core.model.DigestCard
 import dev.opensms.core.model.ExpenseDashboard
 import dev.opensms.core.model.SearchFilter
 import dev.opensms.core.model.SearchResponse
+import dev.opensms.core.model.SmsCategory
 import dev.opensms.core.model.SmsMessage
 import dev.opensms.core.search.LocalQueryPlanner
 import java.io.File
+
+data class SimOption(
+    val subscriptionId: Int,
+    val slotIndex: Int,
+    val displayName: String,
+)
 
 /**
  * Synchronizes Android's authoritative Telephony provider into Open SMS's native
@@ -34,11 +43,18 @@ import java.io.File
 class OpenSmsRepository(
     private val context: Context,
 ) {
-    private val enricher = SmsEnricher()
     private val store: AndroidEmbeddedSearchStore by lazy { AndroidEmbeddedSearchStore(context) }
     private val queryPlanner: LocalQueryPlanner by lazy { LocalQueryPlanner(store) }
     private val backupEngine = EncryptedBackupEngine()
     private val prefs by lazy { context.getSharedPreferences("opensms_prefs", Context.MODE_PRIVATE) }
+
+    private fun buildEnricher(): SmsEnricher =
+        SmsEnricher(
+            classifier = SmsClassifier(
+                userOverrides = getSenderOverrides(),
+                blockedSenders = getBlockedSenders(),
+            ),
+        )
 
     fun hasReadSmsPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
@@ -46,11 +62,36 @@ class OpenSmsRepository(
 
     fun indexModeName(): String = store.indexMode.name
 
+    fun getActiveSims(): List<SimOption> = runCatching {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            return emptyList()
+        }
+        val sm = context.getSystemService(SubscriptionManager::class.java) ?: return emptyList()
+        sm.activeSubscriptionInfoList.orEmpty().map { info ->
+            val label = info.displayName?.toString()?.takeIf { it.isNotBlank() }
+                ?: info.carrierName?.toString()?.takeIf { it.isNotBlank() }
+                ?: "SIM ${info.simSlotIndex + 1}"
+            SimOption(
+                subscriptionId = info.subscriptionId,
+                slotIndex = info.simSlotIndex,
+                displayName = "SIM ${info.simSlotIndex + 1} · $label",
+            )
+        }.sortedBy { it.slotIndex }
+    }.getOrDefault(emptyList())
+
     fun syncFromTelephony(onProgress: ((indexed: Int, total: Int) -> Unit)? = null): List<SmsMessage> {
         val hasReadSms = hasReadSmsPermission()
+        val enricher = buildEnricher()
+        val starredIds = getStarredMessageIds()
+        val archivedThreads = getArchivedThreadIds()
 
         if (!hasReadSms) {
-            val demo = sampleMessages()
+            val demo = sampleMessages(enricher).map {
+                it.copy(
+                    isStarred = it.id in starredIds,
+                    isArchived = it.threadId in archivedThreads,
+                )
+            }
             store.upsertAll(demo)
             prefs.edit().putBoolean(KEY_USING_DEMO_DATA, true).apply()
             return store.search(SearchFilter(limit = 500))
@@ -119,6 +160,8 @@ class OpenSmsRepository(
                     timestampMillis = date,
                     isIncoming = isIncoming,
                     isRead = isRead,
+                    isStarred = id in starredIds,
+                    isArchived = threadId in archivedThreads,
                 )
                 if (batch.size >= SYNC_BATCH_SIZE) {
                     store.upsertAll(batch)
@@ -136,6 +179,206 @@ class OpenSmsRepository(
         return store.search(SearchFilter(limit = 2000))
     }
 
+    fun ingestIncomingSms(
+        id: Long,
+        threadId: Long,
+        address: String,
+        body: String,
+        timestampMillis: Long,
+        simSlot: Int = 0,
+    ): SmsMessage {
+        val enricher = buildEnricher()
+        val hasReadContacts = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS,
+        ) == PackageManager.PERMISSION_GRANTED
+        val contactName = if (hasReadContacts && address.isNotBlank()) lookupContactName(address) else null
+        val enriched = enricher.enrich(
+            id = id,
+            threadId = threadId,
+            rawAddress = address,
+            contactName = contactName,
+            body = body,
+            timestampMillis = timestampMillis,
+            isIncoming = true,
+            isRead = false,
+            simSlot = simSlot,
+        )
+        runCatching { store.upsert(enriched) }
+        return enriched
+    }
+
+    fun markMessageRead(messageId: Long) {
+        val existing = store.search(SearchFilter(limit = 2000)).firstOrNull { it.id == messageId }
+        if (existing != null && !existing.isRead) {
+            store.upsert(existing.copy(isRead = true))
+        }
+        runCatching {
+            val values = ContentValues().apply { put(Telephony.Sms.READ, 1) }
+            context.contentResolver.update(
+                Telephony.Sms.CONTENT_URI,
+                values,
+                "${Telephony.Sms._ID} = ?",
+                arrayOf(messageId.toString()),
+            )
+        }
+    }
+
+    fun markThreadRead(threadId: Long, isRead: Boolean = true) {
+        val threadMsgs = getThreadMessages(threadId)
+        if (threadMsgs.isNotEmpty()) {
+            store.upsertAll(threadMsgs.map { it.copy(isRead = isRead) })
+        }
+        runCatching {
+            val values = ContentValues().apply { put(Telephony.Sms.READ, if (isRead) 1 else 0) }
+            context.contentResolver.update(
+                Telephony.Sms.CONTENT_URI,
+                values,
+                "${Telephony.Sms.THREAD_ID} = ?",
+                arrayOf(threadId.toString()),
+            )
+        }
+    }
+
+    fun getPinnedThreadIds(): Set<Long> =
+        prefs.getStringSet(KEY_PINNED_THREADS, emptySet())
+            .orEmpty()
+            .mapNotNull { it.toLongOrNull() }
+            .toSet()
+
+    fun togglePinThread(threadId: Long): Boolean {
+        val current = getPinnedThreadIds().toMutableSet()
+        val pinned = if (threadId in current) {
+            current.remove(threadId)
+            false
+        } else {
+            current.add(threadId)
+            true
+        }
+        prefs.edit().putStringSet(KEY_PINNED_THREADS, current.map { it.toString() }.toSet()).apply()
+        return pinned
+    }
+
+    fun getStarredMessageIds(): Set<Long> =
+        prefs.getStringSet(KEY_STARRED_MESSAGES, emptySet())
+            .orEmpty()
+            .mapNotNull { it.toLongOrNull() }
+            .toSet()
+
+    fun toggleStarMessage(messageId: Long): Boolean {
+        val current = getStarredMessageIds().toMutableSet()
+        val starred = if (messageId in current) {
+            current.remove(messageId)
+            false
+        } else {
+            current.add(messageId)
+            true
+        }
+        prefs.edit().putStringSet(KEY_STARRED_MESSAGES, current.map { it.toString() }.toSet()).apply()
+        val existing = store.search(SearchFilter(limit = 2000)).firstOrNull { it.id == messageId }
+        if (existing != null) {
+            store.upsert(existing.copy(isStarred = starred))
+        }
+        return starred
+    }
+
+    fun getArchivedThreadIds(): Set<Long> =
+        prefs.getStringSet(KEY_ARCHIVED_THREADS, emptySet())
+            .orEmpty()
+            .mapNotNull { it.toLongOrNull() }
+            .toSet()
+
+    fun toggleArchiveThread(threadId: Long): Boolean {
+        val current = getArchivedThreadIds().toMutableSet()
+        val archived = if (threadId in current) {
+            current.remove(threadId)
+            false
+        } else {
+            current.add(threadId)
+            true
+        }
+        prefs.edit().putStringSet(KEY_ARCHIVED_THREADS, current.map { it.toString() }.toSet()).apply()
+        val threadMsgs = getThreadMessages(threadId)
+        if (threadMsgs.isNotEmpty()) {
+            store.upsertAll(threadMsgs.map { it.copy(isArchived = archived) })
+        }
+        return archived
+    }
+
+    fun deleteThread(threadId: Long) {
+        val threadMsgs = getThreadMessages(threadId)
+        threadMsgs.forEach { store.delete(it.id) }
+        runCatching {
+            context.contentResolver.delete(
+                Telephony.Sms.CONTENT_URI,
+                "${Telephony.Sms.THREAD_ID} = ?",
+                arrayOf(threadId.toString()),
+            )
+        }
+    }
+
+    fun getSenderOverrides(): Map<String, SmsCategory> =
+        prefs.getStringSet(KEY_SENDER_OVERRIDES, emptySet())
+            .orEmpty()
+            .mapNotNull { entry ->
+                val idx = entry.lastIndexOf('=')
+                if (idx <= 0) return@mapNotNull null
+                val key = entry.substring(0, idx).uppercase()
+                val cat = runCatching { SmsCategory.valueOf(entry.substring(idx + 1)) }.getOrNull()
+                    ?: return@mapNotNull null
+                key to cat
+            }.toMap()
+
+    fun getBlockedSenders(): Set<String> =
+        prefs.getStringSet(KEY_BLOCKED_SENDERS, emptySet())
+            .orEmpty()
+            .map { it.uppercase() }
+            .toSet()
+
+    fun setSenderCategoryOverride(senderKey: String, category: SmsCategory) {
+        val normalizedKey = senderKey.trim().uppercase()
+        if (normalizedKey.isEmpty()) return
+
+        val blocked = getBlockedSenders().toMutableSet()
+        val overrides = getSenderOverrides().toMutableMap()
+        if (category == SmsCategory.SPAM) {
+            blocked.add(normalizedKey)
+            overrides.remove(normalizedKey)
+        } else {
+            blocked.remove(normalizedKey)
+            overrides[normalizedKey] = category
+        }
+        prefs.edit()
+            .putStringSet(KEY_BLOCKED_SENDERS, blocked)
+            .putStringSet(KEY_SENDER_OVERRIDES, overrides.entries.map { "${it.key}=${it.value.name}" }.toSet())
+            .apply()
+
+        val enricher = buildEnricher()
+        val affected = store.search(SearchFilter(limit = 5000)).filter {
+            it.address.equals(normalizedKey, ignoreCase = true) ||
+                it.normalizedEntity.equals(normalizedKey, ignoreCase = true)
+        }
+        if (affected.isNotEmpty()) {
+            val reEnriched = affected.map { msg ->
+                enricher.enrich(
+                    id = msg.id,
+                    threadId = msg.threadId,
+                    rawAddress = msg.address,
+                    contactName = msg.contactName,
+                    body = msg.body,
+                    timestampMillis = msg.timestampMillis,
+                    isIncoming = msg.isIncoming,
+                    isRead = msg.isRead,
+                    isStarred = msg.isStarred,
+                    isArchived = msg.isArchived,
+                    simSlot = msg.simSlot,
+                    hasAttachments = msg.hasAttachments,
+                )
+            }
+            store.upsertAll(reEnriched)
+        }
+    }
+
     private fun lookupContactName(address: String): String? = runCatching {
         val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(address))
         context.contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -149,24 +392,31 @@ class OpenSmsRepository(
     }
 
     fun getThreadMessages(threadId: Long): List<SmsMessage> =
-        store.search(SearchFilter(limit = 500))
+        store.search(SearchFilter(limit = 2000))
             .filter { it.threadId == threadId }
             .sortedBy { it.timestampMillis }
 
-    fun sendReply(address: String, threadId: Long, body: String): SmsMessage {
+    fun sendReply(
+        address: String,
+        threadId: Long,
+        body: String,
+        subscriptionId: Int? = null,
+    ): SmsMessage {
         val trimmed = body.trim()
         val hasSendSms = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.SEND_SMS,
         ) == PackageManager.PERMISSION_GRANTED
 
+        val resolvedThreadId = if (threadId > 0L) {
+            threadId
+        } else {
+            runCatching { Telephony.Threads.getOrCreateThreadId(context, address) }
+                .getOrElse { address.hashCode().toLong() }
+        }
+
         if (hasSendSms && address.isNotBlank() && trimmed.isNotEmpty()) {
-            val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                context.getSystemService(SmsManager::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                SmsManager.getDefault()
-            }
+            val smsManager = resolveSmsManager(subscriptionId)
             val parts = smsManager.divideMessage(trimmed)
             if (parts.size > 1) {
                 smsManager.sendMultipartTextMessage(address, null, parts, null, null)
@@ -186,11 +436,11 @@ class OpenSmsRepository(
         }
 
         val now = System.currentTimeMillis()
-        val outgoing = enricher.enrich(
+        val outgoing = buildEnricher().enrich(
             id = now,
-            threadId = threadId,
+            threadId = resolvedThreadId,
             rawAddress = address,
-            contactName = null,
+            contactName = lookupContactName(address),
             body = trimmed,
             timestampMillis = now,
             isIncoming = false,
@@ -198,6 +448,22 @@ class OpenSmsRepository(
         )
         store.upsert(outgoing)
         return outgoing
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveSmsManager(subscriptionId: Int?): SmsManager {
+        if (subscriptionId != null && subscriptionId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                context.getSystemService(SmsManager::class.java).createForSubscriptionId(subscriptionId)
+            } else {
+                SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
+            }
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.getSystemService(SmsManager::class.java)
+        } else {
+            SmsManager.getDefault()
+        }
     }
 
     fun deleteMessagePermanently(messageId: Long) {
@@ -270,6 +536,7 @@ class OpenSmsRepository(
             BackupDeduplicator.fingerprint(it.address, it.timestampMillis, it.body)
         }.toSet()
         val (newRecords, summary) = BackupDeduplicator.filterNewRecords(archive.messages, existingFps)
+        val enricher = buildEnricher()
         val enriched = newRecords.mapIndexed { idx, rec ->
             enricher.enrich(
                 id = rec.timestampMillis + idx + 1,
@@ -306,7 +573,7 @@ class OpenSmsRepository(
             dismissedIds = getDismissedDigestIds(),
         )
 
-    private fun sampleMessages(): List<SmsMessage> {
+    private fun sampleMessages(enricher: SmsEnricher): List<SmsMessage> {
         val now = System.currentTimeMillis()
         val day = 86_400_000L
         return listOf(
@@ -324,6 +591,11 @@ class OpenSmsRepository(
         private const val SYNC_BATCH_SIZE = 500
         private const val KEY_USING_DEMO_DATA = "using_demo_data"
         private const val KEY_DISMISSED_DIGEST = "dismissed_digest_ids"
+        private const val KEY_PINNED_THREADS = "pinned_thread_ids"
+        private const val KEY_STARRED_MESSAGES = "starred_message_ids"
+        private const val KEY_ARCHIVED_THREADS = "archived_thread_ids"
+        private const val KEY_SENDER_OVERRIDES = "sender_category_overrides"
+        private const val KEY_BLOCKED_SENDERS = "blocked_senders"
         private const val KEY_FINANCE_LOCK = "finance_biometric_lock"
         private const val KEY_HYGIENE_OTP_HOURS = "hygiene_otp_hours"
         private const val KEY_HYGIENE_PROMO_DAYS = "hygiene_promo_days"

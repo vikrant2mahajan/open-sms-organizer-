@@ -93,4 +93,49 @@ class CoreParsersTest {
         assertEquals("AB12CD", flight.referenceNumber)
         assertEquals("Copy PNR", flight.actionLabel)
     }
+
+    @Test
+    fun `parses SBI implicit-INR UPI, HDFC VPA UPI, credit card due, and Google G-prefix OTP`() {
+        val sbiUpi = FinanceParser.parse(
+            messageId = 301L,
+            rawSender = "JX-SBIUPI-S",
+            body = "Dear UPI user A/C X1234 debited by 350.0 on date 29Nov26 trf to RAPIDO Refno 432109876543",
+            timestampMillis = 1_764_300_000_000L,
+        )
+        assertNotNull(sbiUpi)
+        assertEquals(TransactionType.DEBIT, sbiUpi!!.type)
+        assertEquals(350.0, sbiUpi.amount, 0.001)
+        assertEquals("INR", sbiUpi.currency)
+        assertEquals("RAPIDO", sbiUpi.merchant)
+        assertEquals(ExpenseCategory.TRAVEL_COMMUTE, sbiUpi.expenseCategory)
+
+        val hdfcUpi = FinanceParser.parse(
+            messageId = 302L,
+            rawSender = "AD-HDFCBK-S",
+            body = "Sent Rs.250.00 From HDFC Bank A/C *9876 To ZOMATO@okhdfcbank On 29/11/26",
+            timestampMillis = 1_764_300_000_000L,
+        )
+        assertNotNull(hdfcUpi)
+        assertEquals(TransactionType.DEBIT, hdfcUpi!!.type)
+        assertEquals("ZOMATO", hdfcUpi.merchant)
+        assertEquals(ExpenseCategory.FOOD_DINING, hdfcUpi.expenseCategory)
+        assertEquals("9876", hdfcUpi.accountLast4)
+
+        val ccBill = ReminderParser.extract(
+            messageId = 303L,
+            rawSender = "VM-ICICIB-S",
+            body = "ICICI Bank Credit Card XX4321 Statement Generated. Total Amount Due: Rs.12,450.00 due by 05 Dec 2026.",
+        )
+        assertNotNull(ccBill)
+        assertEquals(ReminderType.BILL_DUE, ccBill!!.type)
+        assertEquals(12450.0, ccBill.amount!!, 0.001)
+
+        val txnOtp = OtpParser.extract("OTP for txn of Rs. 499 at Zomato is 849201. Do not share.")
+        assertNotNull(txnOtp)
+        assertEquals("849201", txnOtp!!.code)
+
+        val googleOtp = OtpParser.extract("G-731920 is your Google verification code.")
+        assertNotNull(googleOtp)
+        assertEquals("731920", googleOtp!!.code)
+    }
 }
