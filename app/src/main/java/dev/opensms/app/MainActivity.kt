@@ -492,14 +492,19 @@ private fun OpenSmsRoot(
         }
     }
     val reminders = remember(messages) { messages.mapNotNull { it.reminder } }
-    val digestCards = remember(messages, financeLockEnabled, dismissedDigestIds) {
-        runCatching {
-            DigestPrioritizer.build(
-                messages = messages,
-                maskFinanceAmounts = financeLockEnabled,
-                dismissedIds = dismissedDigestIds,
-            )
-        }.getOrDefault(emptyList())
+    val digestCards = remember(messages, financeLockEnabled, dismissedDigestIds, appearance.showSmartDigest) {
+        if (!appearance.showSmartDigest) {
+            emptyList()
+        } else {
+            runCatching {
+                DigestPrioritizer.build(
+                    messages = messages,
+                    maxItems = 3,
+                    maskFinanceAmounts = financeLockEnabled,
+                    dismissedIds = dismissedDigestIds,
+                )
+            }.getOrDefault(emptyList())
+        }
     }
     val backupFile = remember { File(activity.filesDir, "opensms-backup.opensms.enc") }
 
@@ -762,6 +767,10 @@ private fun OpenSmsRoot(
                 onDismissDigestCard = { msgId ->
                     repo.dismissFromDigest(msgId)
                     dismissedDigestIds = repo.getDismissedDigestIds()
+                },
+                onDisableDigest = {
+                    onUpdateAppearance(appearance.copy(showSmartDigest = false))
+                    scope.launch { snackbarHostState.showSnackbar("Smart Digest hidden (re-enable anytime in Settings)") }
                 },
                 onTogglePinThread = { threadId ->
                     val pinned = repo.togglePinThread(threadId)

@@ -13,6 +13,7 @@ import dev.opensms.core.model.SmsCategory
 import dev.opensms.core.model.SmsMessage
 import dev.opensms.core.model.TransactionType
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import kotlin.math.abs
@@ -231,7 +232,7 @@ object DigestPrioritizer {
     fun build(
         messages: List<SmsMessage>,
         nowMillis: Long = System.currentTimeMillis(),
-        maxItems: Int = 10,
+        maxItems: Int = 3,
         maskFinanceAmounts: Boolean = true,
         dismissedIds: Set<Long> = emptySet(),
     ): List<DigestCard> {
@@ -242,66 +243,98 @@ object DigestPrioritizer {
                 it.id !in dismissedIds
         }
 
-        val cards = mutableListOf<Pair<Int, DigestCard>>()
+        val cards = mutableListOf<Triple<Int, Long, DigestCard>>()
         val tenMinutesMs = 10 * 60 * 1000L
+        val fortyEightHoursMs = 48 * 60 * 60 * 1000L
+        val today = Instant.ofEpochMilli(nowMillis).atZone(ZoneOffset.UTC).toLocalDate()
+        val maxUpcomingDate = today.plusDays(14)
 
         for (msg in recent) {
+            val ageMs = nowMillis - msg.timestampMillis
+            if (ageMs < 0L) continue
             val senderLabel = msg.contactName ?: msg.normalizedEntity
+            val threadKey = if (msg.threadId != 0L) msg.threadId else msg.id
             when {
-                msg.otp != null && !msg.isRead && (nowMillis - msg.timestampMillis) <= tenMinutesMs -> {
+                msg.otp != null && !msg.isRead && ageMs <= tenMinutesMs -> {
                     val otp = msg.otp!!
-                    cards += 1 to DigestCard(
-                        messageId = msg.id,
-                        priority = DigestPriority.URGENT_OTP,
-                        senderTitle = senderLabel,
-                        summary = "${otp.contextLabel} OTP${otp.associatedAmount?.let { " · $it" } ?: ""}",
-                        actionLabel = "Copy ${otp.code}",
-                        otpCode = otp.code,
-                        timestampMillis = msg.timestampMillis,
+                    cards += Triple(
+                        1,
+                        threadKey,
+                        DigestCard(
+                            messageId = msg.id,
+                            priority = DigestPriority.URGENT_OTP,
+                            senderTitle = senderLabel,
+                            summary = "${otp.contextLabel} OTP${otp.associatedAmount?.let { " · $it" } ?: ""}",
+                            actionLabel = "Copy ${otp.code}",
+                            otpCode = otp.code,
+                            timestampMillis = msg.timestampMillis,
+                        ),
                     )
                 }
-                msg.category == SmsCategory.PERSONAL && !msg.isRead -> {
-                    cards += 2 to DigestCard(
-                        messageId = msg.id,
-                        priority = DigestPriority.PERSONAL_UNREAD,
-                        senderTitle = senderLabel,
-                        summary = msg.body.take(90),
-                        actionLabel = "Mark Read",
-                        timestampMillis = msg.timestampMillis,
+                msg.category == SmsCategory.PERSONAL && !msg.isRead && ageMs <= fortyEightHoursMs -> {
+                    cards += Triple(
+                        2,
+                        threadKey,
+                        DigestCard(
+                            messageId = msg.id,
+                            priority = DigestPriority.PERSONAL_UNREAD,
+                            senderTitle = senderLabel,
+                            summary = msg.body.take(90),
+                            actionLabel = "Mark Read",
+                            timestampMillis = msg.timestampMillis,
+                        ),
                     )
                 }
                 msg.reminder != null && !msg.reminder!!.isCompleted -> {
                     val rem = msg.reminder!!
-                    val amountPart = rem.amount?.let {
-                        if (maskFinanceAmounts) " · *****" else " · ${rem.currency} ${"%.0f".format(it)}"
-                    } ?: ""
-                    cards += 3 to DigestCard(
-                        messageId = msg.id,
-                        priority = DigestPriority.UPCOMING_REMINDER,
-                        senderTitle = rem.title,
-                        summary = "${rem.dueDateIso ?: "Upcoming"}$amountPart",
-                        actionLabel = rem.actionLabel ?: "Open",
-                        timestampMillis = msg.timestampMillis,
-                    )
+                    val parsedDue = rem.dueDateIso?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+                    val isFreshUpcoming = if (parsedDue != null) {
+                        !parsedDue.isBefore(today) && !parsedDue.isAfter(maxUpcomingDate)
+                    } else {
+                        ageMs <= fortyEightHoursMs
+                    }
+                    if (isFreshUpcoming) {
+                        val amountPart = rem.amount?.let {
+                            if (maskFinanceAmounts) " · *****" else " · ${rem.currency} ${"%.0f".format(it)}"
+                        } ?: ""
+                        cards += Triple(
+                            3,
+                            threadKey,
+                            DigestCard(
+                                messageId = msg.id,
+                                priority = DigestPriority.UPCOMING_REMINDER,
+                                senderTitle = rem.title,
+                                summary = "${rem.dueDateIso ?: "Upcoming"}$amountPart",
+                                actionLabel = rem.actionLabel ?: "Open",
+                                timestampMillis = msg.timestampMillis,
+                            ),
+                        )
+                    }
                 }
-                msg.transaction != null && !msg.isRead -> {
+                msg.transaction != null && !msg.isRead && ageMs <= fortyEightHoursMs -> {
                     val tx = msg.transaction!!
                     val amountPart = if (maskFinanceAmounts) "*****" else "${tx.currency} ${"%.2f".format(tx.amount)}"
-                    cards += 4 to DigestCard(
-                        messageId = msg.id,
-                        priority = DigestPriority.FINANCIAL_ALERT,
-                        senderTitle = tx.institution,
-                        summary = "${tx.type.name.lowercase().replaceFirstChar { it.uppercase() }} $amountPart${tx.merchant?.let { " at $it" } ?: ""}",
-                        actionLabel = "Open",
-                        timestampMillis = msg.timestampMillis,
+                    cards += Triple(
+                        4,
+                        threadKey,
+                        DigestCard(
+                            messageId = msg.id,
+                            priority = DigestPriority.FINANCIAL_ALERT,
+                            senderTitle = tx.institution,
+                            summary = "${tx.type.name.lowercase().replaceFirstChar { it.uppercase() }} $amountPart${tx.merchant?.let { " at $it" } ?: ""}",
+                            actionLabel = "Open",
+                            timestampMillis = msg.timestampMillis,
+                        ),
                     )
                 }
             }
         }
 
+        val seenThreads = mutableSetOf<Long>()
         return cards
-            .sortedWith(compareBy<Pair<Int, DigestCard>> { it.first }.thenByDescending { it.second.timestampMillis })
-            .map { it.second }
+            .sortedWith(compareBy<Triple<Int, Long, DigestCard>> { it.first }.thenByDescending { it.third.timestampMillis })
+            .filter { seenThreads.add(it.second) }
+            .map { it.third }
             .take(maxItems)
     }
 }

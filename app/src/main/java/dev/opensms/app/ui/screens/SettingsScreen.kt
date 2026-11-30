@@ -141,6 +141,16 @@ fun SettingsScreen(
                             )
                         }
                     }
+
+                    HorizontalDivider()
+                    SettingToggleRow(
+                        title = "Show Smart Digest in Inbox",
+                        subtitle = "Optional top 3 recent alerts (last 48h & upcoming bills only).",
+                        checked = appearance.showSmartDigest,
+                        onCheckedChange = { enabled ->
+                            onUpdateAppearance(appearance.copy(showSmartDigest = enabled))
+                        },
+                    )
                 }
             }
         }

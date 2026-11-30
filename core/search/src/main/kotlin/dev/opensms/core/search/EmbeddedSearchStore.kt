@@ -14,7 +14,7 @@ interface EmbeddedSearchStore {
     fun buildExpenseDashboard(currency: String = "INR", nowMillis: Long = System.currentTimeMillis()): ExpenseDashboard
     fun buildPrioritizedDigest(
         nowMillis: Long = System.currentTimeMillis(),
-        maxItems: Int = 10,
+        maxItems: Int = 3,
         maskFinanceAmounts: Boolean = true,
     ): List<DigestCard>
 }

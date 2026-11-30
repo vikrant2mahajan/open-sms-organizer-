@@ -106,6 +106,7 @@ fun InboxScreen(
     onSelectMessage: (SmsMessage) -> Unit,
     onOpenDigestCard: (DigestCard) -> Unit = {},
     onDismissDigestCard: (Long) -> Unit = {},
+    onDisableDigest: () -> Unit = {},
     onTogglePinThread: (Long) -> Unit = {},
     onToggleStarMessage: (Long) -> Unit = {},
     onToggleArchiveThread: (Long) -> Unit = {},
@@ -295,24 +296,38 @@ fun InboxScreen(
         }
 
         if (selectedFilter == InboxFilter.ALL && selectedThreadIds.isEmpty() && digestCards.isNotEmpty()) {
+            val topDigest = digestCards.take(3)
             Column(modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Icon(
-                        Icons.Outlined.AutoAwesome,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
-                    Text(
-                        text = "Smart Digest (${digestCards.size})",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.AutoAwesome,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = "Smart Digest (${topDigest.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    TextButton(
+                        onClick = onDisableDigest,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text("Hide", style = MaterialTheme.typography.labelSmall)
+                    }
                 }
                 Row(
                     modifier = Modifier
@@ -321,7 +336,7 @@ fun InboxScreen(
                         .padding(horizontal = 16.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    digestCards.take(6).forEach { card ->
+                    topDigest.forEach { card ->
                         Card(
                             onClick = {
                                 if (card.otpCode != null) {

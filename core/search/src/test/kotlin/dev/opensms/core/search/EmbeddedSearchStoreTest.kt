@@ -69,12 +69,20 @@ class EmbeddedSearchStoreTest {
             assertEquals(1, dashboard.accounts.size)
             assertEquals(47502.0, dashboard.accounts.first().latestBalance!!, 0.01)
 
-            // 7. Glance Prioritized Digest (OTP first, Personal second, excludes SPAM, masks Finance)
+            // 7. Glance Prioritized Digest (OTP first, Personal second, excludes old >48h & SPAM, caps at top 3)
             val digest = store.buildPrioritizedDigest(nowMillis = now, maskFinanceAmounts = true)
+            assertTrue(digest.size <= 3)
             assertEquals(DigestPriority.URGENT_OTP, digest.first().priority)
             assertEquals("6363", digest.first().otpCode)
             assertTrue(digest.none { it.messageId == 8L })
-            assertTrue(digest.any { it.priority == DigestPriority.FINANCIAL_ALERT && it.summary.contains("*****") })
+            assertTrue(digest.none { it.messageId == 1L }) // Oct 15 transaction is >48h old
+            assertTrue(digest.none { it.messageId == 4L }) // Nov 20 transaction is >48h old
+
+            // Recent unread financial alert (<48h) DOES appear masked
+            val recentTx = enricher.enrich(9, 6, "AD-HDFCBK-S", null, "Spent Rs.250.00 On HDFC Bank Card XX1234 at Uber. Avbl bal Rs.47252", epoch(2026, 11, 29, 10, 0))
+            val digestWithRecentTx = DigestPrioritizer.build(messages + recentTx, nowMillis = now, maskFinanceAmounts = true)
+            assertTrue(digestWithRecentTx.size <= 3)
+            assertTrue(digestWithRecentTx.any { it.priority == DigestPriority.FINANCIAL_ALERT && it.summary.contains("*****") })
 
             // 8. Robust search: time-phrase stripping, brand-scoped OTP, and facet-only filtering
             val lastMonthHdfc = planner.ask("HDFC last month", nowMillis = now)

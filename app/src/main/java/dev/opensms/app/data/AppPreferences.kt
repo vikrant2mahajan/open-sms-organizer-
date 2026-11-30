@@ -26,6 +26,7 @@ data class AppAppearanceSettings(
     val fontScale: FontScalePreset = FontScalePreset.MEDIUM,
     val swipeRightAction: SwipeAction = SwipeAction.ARCHIVE,
     val swipeLeftAction: SwipeAction = SwipeAction.DELETE,
+    val showSmartDigest: Boolean = true,
 )
 
 data class ContactEntry(

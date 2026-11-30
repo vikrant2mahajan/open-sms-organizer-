@@ -120,11 +120,13 @@ class OpenSmsRepository(
         val swipeLeft = prefs.getString(KEY_SWIPE_LEFT, null)
             ?.let { runCatching { SwipeAction.valueOf(it) }.getOrNull() }
             ?: SwipeAction.DELETE
+        val showSmartDigest = prefs.getBoolean(KEY_SHOW_SMART_DIGEST, true)
         return AppAppearanceSettings(
             themeMode = theme,
             fontScale = font,
             swipeRightAction = swipeRight,
             swipeLeftAction = swipeLeft,
+            showSmartDigest = showSmartDigest,
         )
     }
 
@@ -134,6 +136,7 @@ class OpenSmsRepository(
             .putString(KEY_FONT_SCALE, settings.fontScale.name)
             .putString(KEY_SWIPE_RIGHT, settings.swipeRightAction.name)
             .putString(KEY_SWIPE_LEFT, settings.swipeLeftAction.name)
+            .putBoolean(KEY_SHOW_SMART_DIGEST, settings.showSmartDigest)
             .apply()
     }
 
@@ -693,5 +696,6 @@ class OpenSmsRepository(
         private const val KEY_FONT_SCALE = "font_scale"
         private const val KEY_SWIPE_RIGHT = "swipe_right_action"
         private const val KEY_SWIPE_LEFT = "swipe_left_action"
+        private const val KEY_SHOW_SMART_DIGEST = "show_smart_digest"
     }
 }
